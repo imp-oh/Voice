@@ -1,0 +1,131 @@
+# Voice Studio · 实时语音听写胶囊
+
+<p align="center"><img src="docs/icon.png" alt="Voice Studio icon" width="128"></p>
+
+一个用 **Rust GUI (eframe/egui)** 写的、常驻悬浮的语音听写工具：一条 540×84 的胶囊悬浮条，
+把光标放进任意输入框，点麦克风或按快捷键说话，**定稿文字会自动打到你正在输入的地方**；
+识别由本地 **Qwen3-ASR-1.7B**（NVIDIA GPU / CUDA）完成，全程离线，音频不出本机。
+
+<p align="center"><img src="docs/screenshot.png" alt="Voice Studio settings panel" width="380"></p>
+
+> A tiny always-on-top call-style capsule bar for real-time local speech-to-text (dictation)
+> with Qwen3-ASR-1.7B. Rust GUI (eframe/egui + cpal) + Python sidecar over stdio JSON-lines.
+
+## 功能
+
+- **悬浮胶囊条**：无边框、透明、始终置顶、不抢焦点、不进任务栏 / Alt+Tab；整条胶囊可拖动，外面没有任何矩形背景（Win32 圆角区域裁剪）。
+- **通话式状态反馈**：聆听时左侧状态块橙色律动（均衡器双竖条 + 柔光脉冲）、橙→黄波形实时跳动；挂断后状态块变为安静的深灰块、波形转灰，红色 ✕ 结束键变为绿色「开始通话」键。
+- **语音听写注入**：定稿（final）通过 `SendInput`（Unicode）逐字输入到当前前台窗口的光标处；interim 只显示在消息面板不注入；默认不加空格、不自动回车（可在设置里开关）。挂断只结束本次聆听，绝不退出应用。
+- **消息面板**：单一圆角卡片，消息为右对齐橙色气泡 + 白字（只显示文字本身），识别中的 interim 带跳动省略号；底部「历史 N 句 / 复制 / 清空」。
+- **全局快捷键（可自行按键录制）**：
+  - 开始/停止聆听：默认 `Ctrl+Alt+Space`，若被占用自动回退（本机回退为 `Ctrl+Shift+Space`）；
+  - 预交上屏：默认 `Ctrl+Alt+Enter`，聆听中随时把当前 interim 文字立刻填入光标处，该句定稿后不再重复注入。
+  - 设置里的两个快捷键字段直接点击后**按键盘录制新组合**（需含 Ctrl 或 Alt，Esc 或点别处取消），立即重新注册。
+- **设置面板**（Apple 风格分组卡片，深色 + 橙色主题）：输入设备选择、模型目录选择（文件夹选择器，保存在 `.voice-studio.json`，选择后立即重启识别进程）、听写模式 / 自动回车 / 句末加空格开关、两个热键开关与录制字段、底部状态与「退出应用」。
+- **v1.0 胶囊与图标**：`icon.svg` 渲染的多尺寸 `icon.ico` 已嵌入 exe，窗口图标同步显示。
+- **离线 & 本地**：模型权重在本地（默认 `models/Qwen3-ASR-1.7B`），不上传任何音频。
+
+## 打包与运行
+
+### 直接运行打包产物
+
+```text
+dist/VoiceStudio/
+  voice-studio.exe      ← release 版，内嵌图标
+  Start.bat             ← 双击启动
+  icon.ico / icon.png
+  asr/asr_worker.py     ← Python 边车
+  README.md / LICENSE
+```
+
+- 把模型放到 `dist/VoiceStudio/models/Qwen3-ASR-1.7B`，或在应用设置「模型 → 选择…」里指定任意包含 `config.json` 的 Qwen3-ASR 权重目录即可。
+- 边车需要带 `torch`（CUDA）和 `qwen-asr` 的 Python 3.10–3.12：默认依次使用项目根 `.venv`、`VOICE_STUDIO_PYTHON` 环境变量、PATH 里的 `python`。
+- 压缩包：`dist/VoiceStudio-win64.zip`（不含 4.4 GB 模型与 Python 虚拟环境）。
+
+### 源码运行
+
+```powershell
+# 1) 下载模型（ModelScope）
+modelscope download --model Qwen/Qwen3-ASR-1.7B --local_dir models/Qwen3-ASR-1.7B
+
+# 2) Python 边车环境（复用系统 PyTorch）
+python -m venv --system-site-packages .venv
+.venv\Scripts\python.exe -m pip install -U qwen-asr
+
+# 3) 启动（编译并运行）
+.\scripts\start.ps1            # 或 .\scripts\start.ps1 -Release；或 cd app; cargo run --release
+```
+
+> crates.io 镜像：`app/.cargo/config.toml` 指向 `rsproxy.cn` 加速国内下载。
+> wav 回放演示（无麦克风）：`.\scripts\start.ps1 --wav asr/samples/asr_zh.wav`，点绿色开始键即可。
+
+## 使用
+
+1. 启动后模型约 3–4 秒加载完成，底部/设置显示「模型就绪 · CUDA」。
+2. 把光标放进任意输入框（记事本、浏览器、聊天框…）。
+3. 按 `Ctrl+Shift+Space`（或点胶囊上的橙色块 / 麦克风）开始聆听，对着麦克风说话。
+4. 停顿约 0.7 秒自动定稿，文字自动输入到光标处并进入消息历史；也可在说话中途按 `Ctrl+Alt+Enter`（预交上屏）立刻把当前文字填入。
+5. 按快捷键或点红色 ✕ 结束本次聆听（应用继续常驻后台）；点绿色键再次开始。
+6. 齿轮打开设置、气泡打开消息面板；退出应用只在设置底部「退出应用」。
+
+## 命令行参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `--device <名称>` | 启动时选用的输入设备名称（默认系统默认输入设备） |
+| `--wav <文件>` | 回放模式：开始聆听后实时回放该 wav 走同一 VAD/ASR 管线 |
+| `--model <目录>` | 指定模型目录（优先于 `.voice-studio.json` 与默认路径） |
+| `--worker-log <文件>` | 边车 stderr 日志（默认 `logs/asr-worker.log`） |
+| `--app-log <文件>` | 应用事件日志（默认 `logs/app.log`） |
+| `--ui-dump <文件>` | 启动约 90 帧后输出界面状态文本（调试/验收） |
+| `--list-devices` | 列出输入设备后退出 |
+| `--probe-mic [名称] [--seconds N] [--capture-out f.wav] [--log f.log]` | 采集探针（真实采集并跑重采样+VAD） |
+| `--probe-wav <in.wav> [--capture-out f.wav] [--log f.log]` | 用 wav 跑同一重采样+VAD 探针 |
+
+环境变量：`VOICE_STUDIO_ROOT`（项目根，默认从 cwd / exe 祖先目录查找含 `asr/asr_worker.py` 的目录）、`VOICE_STUDIO_PYTHON`（自定义 Python 解释器）。
+模型目录优先级：`--model` > 设置里保存的 `.voice-studio.json` > `models/Qwen3-ASR-1.7B`。
+
+## 架构
+
+```text
+┌────────────── voice-studio.exe (Rust, eframe/egui) ──────────────┐
+│  cpal 麦克风采集 ──► 重采样 16 kHz ──► 能量 VAD 切句 ──► 任务槽    │
+│        ▲                                  │ partial(0.75s)/final   │
+│        │ --wav 回放线程                    ▼                        │
+│  egui 胶囊 UI ◄── UiEvent ── 调度线程 ──► stdio JSON-lines ──► Python 边车
+│        │                                         asr/asr_worker.py
+│        ├─► SendInput 注入前台光标                Qwen3-ASR-1.7B (CUDA, bf16)
+│        └─► 全局热键线程（RegisterHotKey × 2）
+└──────────────────────────────────────────────────────────────────┘
+```
+
+- `app/src/app.rs`：胶囊 UI（动效、圆形按钮、消息面板、Apple 风格设置面板、听写注入、热键录制）。
+- `app/src/win.rs`：Win32 无焦点置顶样式、圆角区域裁剪、SendInput Unicode 注入、全局热键线程、拖动与焦点交接。
+- `app/src/pipeline.rs` / `vad.rs` / `resample.rs`：重采样、能量 VAD（20 ms 帧、自适应门限、0.7 s 静音定稿、300 ms 预卷、最长 30 s）。
+- `app/src/asr.rs`：Python 边车会话（generation 标记支持换模型热重启）。
+- `asr/asr_worker.py`：加载模型，stdin/stdout JSON-lines 协议（`transcribe` / `ping` / `quit`）。
+- `app/build.rs` + `icon.ico`：把 `icon.svg` 渲染的图标嵌入 exe 资源；`icon_256.rgba` 作为窗口图标。
+
+## 测试与验证
+
+```powershell
+cd app; cargo test                             # Rust 单元测试（重采样/VAD/WAV/协议/注入文本展开）
+.venv\Scripts\python.exe asr\verify_baseline.py # 模型单条 wav 基线
+.venv\Scripts\python.exe asr\test_client.py     # 边车协议 3 段真实语音
+cargo run -- --list-devices
+cargo run -- --probe-wav ..\asr\samples\asr_zh.wav --capture-out out.wav
+```
+
+## 已知限制
+
+- interim 为“对当前整句反复重解码”的结果，短句或吞字时可能抖动，定稿以 final 为准。
+- 默认 `cuda:0`；纯 CPU 机器暂未在 GUI 中提供 device 切换。
+- 蓝牙免提耳麦偶尔出现瞬时 buffer underrun，仅记日志一次，不弹提示。
+- 模型与 Python 环境需自行准备（仓库不包含）。
+
+## 致谢与协议
+
+- 语音识别模型：[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)（ModelScope: `Qwen/Qwen3-ASR-1.7B`）。
+- Rust：`eframe`/`egui`、`cpal`、`serde`/`serde_json`、`base64`、`rfd`、`winresource`。
+- Python：`qwen-asr`、`transformers`、`torch`、`soundfile`、`soxr`。
+- 本项目代码以 [MIT License](LICENSE) 开源；`asr/samples/` 示例音频来自 Qwen3-ASR 官方示例仓库，仅用于测试。

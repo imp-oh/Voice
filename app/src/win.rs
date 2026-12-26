@@ -1,0 +1,577 @@
+//! Own code: Windows native integration for the floating pill bar and voice dictation.
+//!
+//! * `make_no_activate` — add `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` so clicking the bar
+//!   never steals focus from the text field the user is dictating into, and the bar stays
+//!   out of Alt+Tab / the taskbar.
+//! * `inject_text` — type the finalized transcript into the focused control of the current
+//!   foreground window with `SendInput(KEYEVENTF_UNICODE)`.
+//! * `spawn_hotkey_controller` — own the global hotkey on a dedicated message thread,
+//!   re-register live when the settings panel changes it, and forward `WM_HOTKEY` to the UI.
+//! * `cursor_pos` / `window_pos` / `move_window` — manual title-bar-less dragging.
+//!
+//! On non-Windows targets these become safe no-ops with an explanatory status string.
+
+use std::sync::mpsc::Sender;
+
+use crate::bus::{HotkeyKind, UiEvent};
+
+pub const WINDOW_TITLE: &str = "Voice Studio";
+
+// Virtual-key / modifier values (kept platform-independent so they are usable in const tables).
+pub const MOD_ALT_VAL: u32 = 0x0001;
+pub const MOD_CONTROL_VAL: u32 = 0x0002;
+pub const MOD_SHIFT_VAL: u32 = 0x0004;
+pub const MOD_NOREPEAT_VAL: u32 = 0x4000;
+pub const VK_SPACE_VAL: u32 = 0x20;
+pub const VK_RETURN_VAL: u32 = 0x0D;
+
+/// Startup defaults; if one is already taken by another program the app falls back along its
+/// list until the user records their own combination in the settings panel.
+pub const DEFAULT_TOGGLE: &[(&str, u32, u32)] = &[
+    ("Ctrl+Alt+Space", MOD_CONTROL_VAL | MOD_ALT_VAL, VK_SPACE_VAL),
+    ("Ctrl+Shift+Space", MOD_CONTROL_VAL | MOD_SHIFT_VAL, VK_SPACE_VAL),
+    ("Alt+Shift+Space", MOD_ALT_VAL | MOD_SHIFT_VAL, VK_SPACE_VAL),
+    ("Ctrl+Alt+Shift+Space", MOD_CONTROL_VAL | MOD_ALT_VAL | MOD_SHIFT_VAL, VK_SPACE_VAL),
+];
+pub const DEFAULT_COMMIT: &[(&str, u32, u32)] = &[
+    ("Ctrl+Alt+Enter", MOD_CONTROL_VAL | MOD_ALT_VAL, VK_RETURN_VAL),
+    ("Ctrl+Shift+Enter", MOD_CONTROL_VAL | MOD_SHIFT_VAL, VK_RETURN_VAL),
+    ("Alt+Shift+Enter", MOD_ALT_VAL | MOD_SHIFT_VAL, VK_RETURN_VAL),
+    ("Ctrl+Alt+Shift+Enter", MOD_CONTROL_VAL | MOD_ALT_VAL | MOD_SHIFT_VAL, VK_RETURN_VAL),
+];
+
+#[derive(Clone, Debug)]
+pub struct HotkeyBinding {
+    pub enabled: bool,
+    pub label: String,
+    pub mods: u32,
+    pub vk: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct HotkeyConfig {
+    pub toggle: HotkeyBinding,
+    pub commit: HotkeyBinding,
+}
+
+pub fn initial_hotkey_config() -> HotkeyConfig {
+    let (tl, tm, tv) = DEFAULT_TOGGLE[0];
+    let (cl, cm, cv) = DEFAULT_COMMIT[0];
+    HotkeyConfig {
+        toggle: HotkeyBinding { enabled: true, label: tl.to_string(), mods: tm, vk: tv },
+        commit: HotkeyBinding { enabled: true, label: cl.to_string(), mods: cm, vk: cv },
+    }
+}
+
+/// Maps a pressed non-modifier key to its display name and Windows virtual-key code.
+pub fn key_name_vk(key: egui::Key) -> Option<(&'static str, u32)> {
+    use egui::Key::*;
+    Some(match key {
+        A => ("A", 0x41), B => ("B", 0x42), C => ("C", 0x43), D => ("D", 0x44), E => ("E", 0x45),
+        F => ("F", 0x46), G => ("G", 0x47), H => ("H", 0x48), I => ("I", 0x49), J => ("J", 0x4A),
+        K => ("K", 0x4B), L => ("L", 0x4C), M => ("M", 0x4D), N => ("N", 0x4E), O => ("O", 0x4F),
+        P => ("P", 0x50), Q => ("Q", 0x51), R => ("R", 0x52), S => ("S", 0x53), T => ("T", 0x54),
+        U => ("U", 0x55), V => ("V", 0x56), W => ("W", 0x57), X => ("X", 0x58), Y => ("Y", 0x59),
+        Z => ("Z", 0x5A),
+        Num0 => ("0", 0x30), Num1 => ("1", 0x31), Num2 => ("2", 0x32), Num3 => ("3", 0x33), Num4 => ("4", 0x34),
+        Num5 => ("5", 0x35), Num6 => ("6", 0x36), Num7 => ("7", 0x37), Num8 => ("8", 0x38), Num9 => ("9", 0x39),
+        F1 => ("F1", 0x70), F2 => ("F2", 0x71), F3 => ("F3", 0x72), F4 => ("F4", 0x73), F5 => ("F5", 0x74), F6 => ("F6", 0x75),
+        F7 => ("F7", 0x76), F8 => ("F8", 0x77), F9 => ("F9", 0x78), F10 => ("F10", 0x79), F11 => ("F11", 0x7A), F12 => ("F12", 0x7B),
+        Space => ("Space", VK_SPACE_VAL), Enter => ("Enter", VK_RETURN_VAL), Tab => ("Tab", 0x09),
+        Backspace => ("Backspace", 0x08), Insert => ("Insert", 0x2D), Delete => ("Delete", 0x2E),
+        Home => ("Home", 0x24), End => ("End", 0x23), PageUp => ("PageUp", 0x21), PageDown => ("PageDown", 0x22),
+        ArrowLeft => ("Left", 0x25), ArrowUp => ("Up", 0x26), ArrowRight => ("Right", 0x27), ArrowDown => ("Down", 0x28),
+        Minus => ("-", 0xBD), Equals => ("=", 0xBB), Comma => (",", 0xBC), Period => (".", 0xBE), Slash => ("/", 0xBF),
+        Semicolon => (";", 0xBA), Quote => ("'", 0xDE), OpenBracket => ("[", 0xDB), CloseBracket => ("]", 0xDD),
+        Backslash => ("\\", 0xDC), Backtick => ("`", 0xC0),
+        _ => return None,
+    })
+}
+
+/// Composes the modifier bitmask and label ("Ctrl+Alt+K") for a captured combo.
+pub fn compose_hotkey(ctrl: bool, alt: bool, shift: bool, key_name: &str) -> (String, u32) {
+    let mut mods = 0u32;
+    let mut parts: Vec<&str> = Vec::new();
+    if ctrl { mods |= MOD_CONTROL_VAL; parts.push("Ctrl"); }
+    if alt { mods |= MOD_ALT_VAL; parts.push("Alt"); }
+    if shift { mods |= MOD_SHIFT_VAL; parts.push("Shift"); }
+    parts.push(key_name);
+    (parts.join("+"), mods)
+}
+
+/// Handle the UI thread uses to (re)configure the global hotkey at runtime.
+pub struct HotkeyController {
+    #[cfg(windows)]
+    wake: isize,
+    #[cfg(windows)]
+    pending: std::sync::Arc<std::sync::Mutex<Option<HotkeyConfig>>>,
+}
+
+impl HotkeyController {
+    pub fn update(&self, cfg: HotkeyConfig) {
+        #[cfg(windows)]
+        unsafe {
+            if let Ok(mut p) = self.pending.lock() {
+                *p = Some(cfg);
+            }
+            windows_sys::Win32::System::Threading::SetEvent(self.wake as windows_sys::Win32::Foundation::HANDLE);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = cfg;
+        }
+    }
+}
+
+/// Win32 `KEYEVENTF_*` flags (kept platform-independent so the text expansion is unit-testable).
+pub const KEYEVENTF_UNICODE: u32 = 0x0004;
+pub const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // `Disabled` is only produced on non-Windows targets
+pub enum InjectOutcome {
+    Injected { chars: usize, target: String },
+    OwnWindow,
+    NoFocusWindow,
+    Disabled,
+    Failed(String),
+}
+
+/// Compose the text actually typed: optional trailing space for sentence separation.
+pub fn compose_inject_text(text: &str, append_space: bool) -> String {
+    let t = text.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if append_space {
+        format!("{t} ")
+    } else {
+        t.to_string()
+    }
+}
+
+/// Expand text into SendInput scan events `(wScan, dwFlags)`: one key-down + key-up per
+/// UTF-16 code unit, flagged `KEYEVENTF_UNICODE` so the text bypasses the IME.
+pub fn text_to_scan_events(text: &str) -> Vec<(u16, u32)> {
+    let mut events = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        events.push((unit, KEYEVENTF_UNICODE));
+        events.push((unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+    events
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use windows_sys::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, CreateEventW, GetCurrentProcessId, GetCurrentThreadId, ResetEvent, INFINITE,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, SendInput, SetFocus, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, VK_RETURN,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+        GetWindowRect, SetForegroundWindow,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, MsgWaitForMultipleObjects,
+        PeekMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, MSG, PM_REMOVE, QS_ALLINPUT,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_HOTKEY, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn window_title(hwnd: HWND) -> String {
+        let mut buf = vec![0u16; 256];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    unsafe fn window_class(hwnd: HWND) -> String {
+        let mut buf = vec![0u16; 128];
+        let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    unsafe fn find_own_window(title: &str) -> Option<HWND> {
+        let t = wide(title);
+        let hwnd = FindWindowW(std::ptr::null(), t.as_ptr());
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == GetCurrentProcessId() {
+            Some(hwnd)
+        } else {
+            None
+        }
+    }
+
+    /// Add `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` (and drop `WS_EX_APPWINDOW`) on the window.
+    /// winit re-applies its own cached ex-style in some situations, so the app calls this
+    /// periodically; returns `true` when bits had to be (re)written.
+    pub fn ensure_no_activate(hwnd: isize) -> bool {
+        unsafe {
+            let h = hwnd as HWND;
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            let want = (ex | (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize))
+                & !(WS_EX_APPWINDOW as isize);
+            if want == ex {
+                return false;
+            }
+            SetWindowLongPtrW(h, GWL_EXSTYLE, want);
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            true
+        }
+    }
+
+    /// Clip the window to one rounded card (the pill, or pill + expanded body) using a Win32
+    /// window region, so Windows itself shows nothing outside the shape — no rectangular
+    /// backdrop, and clicks outside the shape pass through to windows underneath.
+    pub fn set_pill_region(hwnd: isize, w: i32, h: i32, radius: i32) {
+        unsafe {
+            let rgn = CreateRoundRectRgn(0, 0, w, h, radius * 2, radius * 2);
+            if rgn.is_null() {
+                return;
+            }
+            // On success the system owns the region; on failure we free it ourselves.
+            if SetWindowRgn(hwnd as HWND, rgn, 1) == 0 {
+                DeleteObject(rgn);
+            }
+        }
+    }
+
+    pub fn make_no_activate(title: &str) -> Result<isize, String> {
+        unsafe {
+            let hwnd = find_own_window(title).ok_or_else(|| format!("未找到标题为「{title}」的窗口"))?;
+            ensure_no_activate(hwnd as isize);
+            Ok(hwnd as isize)
+        }
+    }
+
+    fn build_input(w_scan: u16, flags: u32) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: w_scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    fn send_all(inputs: &[INPUT]) -> Result<(), String> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != inputs.len() {
+            return Err(format!("SendInput 仅发送 {sent}/{} 个事件（可能被权限/UIPI 拦截）", inputs.len()));
+        }
+        Ok(())
+    }
+
+    fn send_enter() -> Result<(), String> {
+        let vk = VK_RETURN as u16;
+        let down = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 } },
+        };
+        let up = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 },
+            },
+        };
+        send_all(&[down, up])
+    }
+
+    /// Type `text` into the focused control of the foreground window (when it is not ours).
+    pub fn inject_text(text: &str, append_space: bool, press_enter: bool) -> InjectOutcome {
+        let composed = compose_inject_text(text, append_space);
+        if composed.is_empty() {
+            return InjectOutcome::NoFocusWindow;
+        }
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return InjectOutcome::NoFocusWindow;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid == GetCurrentProcessId() {
+                return InjectOutcome::OwnWindow;
+            }
+            let target = format!("{} [{}]", window_title(fg), window_class(fg));
+            let events = text_to_scan_events(&composed);
+            for chunk in events.chunks(64) {
+                let inputs: Vec<INPUT> = chunk.iter().map(|&(scan, flags)| build_input(scan, flags)).collect();
+                if let Err(e) = send_all(&inputs) {
+                    return InjectOutcome::Failed(e);
+                }
+            }
+            if press_enter {
+                if let Err(e) = send_enter() {
+                    return InjectOutcome::Failed(e);
+                }
+            }
+            InjectOutcome::Injected { chars: composed.chars().count(), target }
+        }
+    }
+
+    /// Runs a dedicated message thread that owns both global hotkeys (start/stop + commit):
+    /// it registers the recorded combos, re-registers live when the settings panel changes them,
+    /// and forwards WM_HOTKEY as HotkeyToggle / HotkeyCommit.
+    pub fn spawn_hotkey_controller(ui_tx: Sender<UiEvent>, initial: HotkeyConfig) -> HotkeyController {
+        use std::sync::{Arc, Mutex};
+        const HOTKEY_TOGGLE_ID: i32 = 0xB001;
+        const HOTKEY_COMMIT_ID: i32 = 0xB002;
+
+        let pending = Arc::new(Mutex::new(Some(initial)));
+        let wake = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let wake_addr = wake as isize;
+        let pending_thread = pending.clone();
+        let _ = std::thread::Builder::new().name("global-hotkey".into()).spawn(move || unsafe {
+            let wake_handle = wake_addr as HANDLE;
+            let mut reg = [false, false];
+            loop {
+                let cfg = pending_thread.lock().ok().and_then(|mut g| g.take());
+                if let Some(cfg) = cfg {
+                    ResetEvent(wake_handle);
+                    let specs = [
+                        (HotkeyKind::Toggle, HOTKEY_TOGGLE_ID, 0usize, &cfg.toggle),
+                        (HotkeyKind::Commit, HOTKEY_COMMIT_ID, 1usize, &cfg.commit),
+                    ];
+                    for (kind, id, slot, b) in specs {
+                        if reg[slot] {
+                            UnregisterHotKey(std::ptr::null_mut(), id);
+                            reg[slot] = false;
+                        }
+                        if !b.enabled || b.vk == 0 {
+                            let _ = ui_tx.send(UiEvent::HotkeyStatus {
+                                kind,
+                                ok: false,
+                                label: b.label.clone(),
+                                detail: "已关闭".into(),
+                            });
+                            continue;
+                        }
+                        if RegisterHotKey(std::ptr::null_mut(), id, b.mods | MOD_NOREPEAT_VAL, b.vk) != 0 {
+                            reg[slot] = true;
+                            let _ = ui_tx.send(UiEvent::HotkeyStatus {
+                                kind,
+                                ok: true,
+                                label: b.label.clone(),
+                                detail: format!("{} 已注册", b.label),
+                            });
+                        } else {
+                            let err = std::io::Error::last_os_error();
+                            let _ = ui_tx.send(UiEvent::HotkeyStatus {
+                                kind,
+                                ok: false,
+                                label: b.label.clone(),
+                                detail: format!("{} 注册失败：{err}（可能被其他程序占用）", b.label),
+                            });
+                        }
+                    }
+                }
+                // wait until a config change is signaled or a thread message (WM_HOTKEY) arrives
+                let handles: [HANDLE; 1] = [wake_handle];
+                MsgWaitForMultipleObjects(1, handles.as_ptr(), 0, INFINITE, QS_ALLINPUT);
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_HOTKEY {
+                        if msg.wParam == HOTKEY_TOGGLE_ID as usize {
+                            let _ = ui_tx.send(UiEvent::HotkeyToggle);
+                        } else if msg.wParam == HOTKEY_COMMIT_ID as usize {
+                            let _ = ui_tx.send(UiEvent::HotkeyCommit);
+                        }
+                    }
+                }
+            }
+        });
+        HotkeyController { wake: wake_addr, pending }
+    }
+
+    /// Foreground window handle (saved while recording a new hotkey).
+    pub fn foreground_window() -> isize {
+        unsafe { GetForegroundWindow() as isize }
+    }
+
+    /// Briefly bring the pill window to the foreground so winit receives key presses
+    /// (the window is WS_EX_NOACTIVATE, so a plain click never activates it).
+    pub fn focus_window(hwnd: isize) -> bool {
+        unsafe {
+            let h = hwnd as HWND;
+            let cur = GetForegroundWindow();
+            if cur == h {
+                return true;
+            }
+            // lift WS_EX_NOACTIVATE for the recording session so the OS lets us take focus
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            let noact = WS_EX_NOACTIVATE as isize;
+            if ex & noact != 0 {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !noact);
+            }
+            let fg_tid = GetWindowThreadProcessId(cur, std::ptr::null_mut());
+            let me = GetCurrentThreadId();
+            if fg_tid != 0 && fg_tid != me {
+                AttachThreadInput(me, fg_tid, 1);
+            }
+            BringWindowToTop(h);
+            SetForegroundWindow(h);
+            SetFocus(h);
+            if fg_tid != 0 && fg_tid != me {
+                AttachThreadInput(me, fg_tid, 0);
+            }
+            GetForegroundWindow() == h
+        }
+    }
+
+    pub fn restore_foreground(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            if GetForegroundWindow() != h {
+                BringWindowToTop(h);
+                SetForegroundWindow(h);
+            }
+        }
+    }
+
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        let mut pt = POINT { x: 0, y: 0 };
+        let ok = unsafe { GetCursorPos(&mut pt) };
+        if ok != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+
+    pub fn window_pos(hwnd: isize) -> Option<(i32, i32)> {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let ok = unsafe { GetWindowRect(hwnd as HWND, &mut r) };
+        if ok != 0 {
+            Some((r.left, r.top))
+        } else {
+            None
+        }
+    }
+
+    pub fn move_window(hwnd: isize, x: i32, y: i32) {
+        unsafe {
+            SetWindowPos(hwnd as HWND, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    #[allow(dead_code)]
+    unsafe fn _keep_imports(_: fn(HWND) -> i32) {
+        let _ = GetWindowTextLengthW;
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::*;
+
+    pub fn ensure_no_activate(_hwnd: isize) -> bool {
+        false
+    }
+
+    pub fn set_pill_region(_hwnd: isize, _w: i32, _h: i32, _radius: i32) {}
+
+    pub fn make_no_activate(_title: &str) -> Result<isize, String> {
+        Err("仅 Windows 支持无焦点置顶胶囊条样式".into())
+    }
+
+    pub fn inject_text(_text: &str, _append_space: bool, _press_enter: bool) -> InjectOutcome {
+        InjectOutcome::Disabled
+    }
+
+    pub fn spawn_hotkey_controller(ui_tx: Sender<UiEvent>, initial: HotkeyConfig) -> HotkeyController {
+        for (kind, b) in [(HotkeyKind::Toggle, &initial.toggle), (HotkeyKind::Commit, &initial.commit)] {
+            let _ = ui_tx.send(UiEvent::HotkeyStatus {
+                kind,
+                ok: false,
+                label: b.label.clone(),
+                detail: "仅 Windows 支持全局热键".into(),
+            });
+        }
+        HotkeyController {}
+    }
+
+    pub fn foreground_window() -> isize {
+        0
+    }
+
+    pub fn focus_window(_hwnd: isize) -> bool {
+        false
+    }
+
+    pub fn restore_foreground(_hwnd: isize) {}
+
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        None
+    }
+
+    pub fn window_pos(_hwnd: isize) -> Option<(i32, i32)> {
+        None
+    }
+
+    pub fn move_window(_hwnd: isize, _x: i32, _y: i32) {}
+}
+
+pub use imp::{
+    cursor_pos, ensure_no_activate, focus_window, foreground_window, inject_text, make_no_activate, move_window,
+    restore_foreground, set_pill_region, spawn_hotkey_controller, window_pos,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chinese_text_expands_to_down_up_pairs() {
+        let ev = text_to_scan_events("你好");
+        assert_eq!(ev.len(), 4);
+        assert_eq!(ev[0], (0x4F60, KEYEVENTF_UNICODE));
+        assert_eq!(ev[1], (0x4F60, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        assert_eq!(ev[2], (0x597D, KEYEVENTF_UNICODE));
+        assert_eq!(ev[3], (0x597D, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+
+    #[test]
+    fn emoji_uses_utf16_surrogate_pairs() {
+        let ev = text_to_scan_events("😀");
+        assert_eq!(ev.len(), 4);
+        assert_eq!(ev[0].0, 0xD83D);
+        assert_eq!(ev[2].0, 0xDE00);
+    }
+
+    #[test]
+    fn compose_appends_space_only_when_enabled() {
+        assert_eq!(compose_inject_text(" 你好，世界。 ", false), "你好，世界。");
+        assert_eq!(compose_inject_text("你好，世界。", true), "你好，世界。 ");
+        assert_eq!(compose_inject_text("   ", true), "");
+    }
+}

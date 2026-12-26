@@ -1,0 +1,1905 @@
+//! Own code: the call-style floating pill bar UI (expanded panels + dictation injection).
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::{Align, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+
+use crate::asr::{self, WorkerConfig};
+use crate::audio;
+use crate::bus::*;
+use crate::pipeline;
+use crate::win;
+
+pub const COLLAPSED_W: f32 = 540.0;
+pub const COLLAPSED_H: f32 = 84.0;
+const PILL_W: f32 = 540.0;
+const PILL_H: f32 = 84.0;
+const CARD_RADIUS: f32 = 42.0;
+const CARD_TOP_GAP: f32 = 10.0;
+const HISTORY_LIST_H: f32 = 246.0;
+const HISTORY_FOOTER_H: f32 = 22.0;
+const HISTORY_TOTAL_H: f32 = 376.0; // 84 pill + 10 gap + 246 list + 4 + 22 footer + 10 bottom
+const SETTINGS_BODY_H: f32 = 456.0;
+const SETTINGS_TOTAL_H: f32 = 560.0; // 84 pill + 10 gap + 456 body + 10 bottom
+
+const WINDOW_BG: Color32 = Color32::from_rgb(11, 12, 16);
+const PILL_BG: Color32 = Color32::from_rgb(23, 25, 31);
+const PANEL_BG: Color32 = Color32::from_rgb(23, 25, 31);
+const MUTED: Color32 = Color32::from_rgb(150, 160, 176);
+const FAINT: Color32 = Color32::from_rgb(104, 114, 130);
+const ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
+const YELLOW: Color32 = Color32::from_rgb(255, 214, 10);
+const AMBER: Color32 = Color32::from_rgb(245, 179, 66);
+const RED: Color32 = Color32::from_rgb(229, 72, 77);
+const RED_HOVER: Color32 = Color32::from_rgb(242, 89, 94);
+// Apple HIG dark-mode semantic palette (System Settings look)
+const SF_LABEL: Color32 = Color32::from_rgb(245, 245, 247);
+const SF_SECONDARY: Color32 = Color32::from_rgb(160, 168, 182);
+const SF_TERTIARY: Color32 = Color32::from_rgb(104, 112, 126);
+const SF_GROUP: Color32 = Color32::from_rgb(30, 33, 42); // grouped cards tuned to the pill slate
+const SF_CELL: Color32 = Color32::from_rgb(42, 46, 57); // controls (popup / push buttons)
+const SF_CELL_HOVER: Color32 = Color32::from_rgb(54, 59, 72);
+const SF_SWITCH_OFF: Color32 = Color32::from_rgb(58, 62, 75);
+const SF_SWITCH_ON: Color32 = Color32::from_rgb(52, 199, 89); // #34C759 systemGreen
+const SF_RED: Color32 = Color32::from_rgb(255, 69, 58); // #FF453A systemRed
+const BTN_R: f32 = 23.0; // one diameter for every circular pill button
+const BTN_BG: Color32 = Color32::from_rgb(38, 41, 50);
+const BTN_BG_HOVER: Color32 = Color32::from_rgb(56, 61, 74);
+const BTN_BG_ACTIVE: Color32 = Color32::from_rgb(58, 45, 22);
+const BTN_ICON: Color32 = Color32::from_rgb(210, 215, 224);
+const MSG_AMBER: Color32 = Color32::from_rgb(242, 112, 20);
+const MSG_INK: Color32 = Color32::from_rgb(255, 255, 255);
+
+pub struct AppSettings {
+    pub wav: Option<PathBuf>,
+    pub device: Option<String>,
+    pub ui_dump: Option<PathBuf>,
+    pub app_log: Option<PathBuf>,
+    pub config_file: Option<PathBuf>,
+    pub worker: WorkerConfig,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Panel {
+    History,
+    Settings,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+struct HistoryItem {
+    text: String,
+    language: String,
+    at: String,
+    duration_s: f32,
+    latency_ms: f64,
+}
+
+#[derive(Clone)]
+enum Status {
+    Loading,
+    Ready { device: String, load_s: f64 },
+    Failed(String),
+    Exited(String),
+}
+
+pub struct VoiceApp {
+    ui_rx: Receiver<UiEvent>,
+    ui_tx: Sender<UiEvent>,
+    audio_tx: Sender<AudioMsg>,
+    slot: SharedSlot,
+    settings: AppSettings,
+    stream: Option<cpal::Stream>,
+    devices: Vec<String>,
+    selected: usize,
+    wav_stop: Option<Arc<AtomicBool>>,
+
+    worker: Status,
+    worker_gen: u64,
+    worker_cfg: WorkerConfig,
+    model_dir: PathBuf,
+    picking_model: bool,
+    interim_utt: Option<u64>,
+    committed_utts: Vec<u64>,
+    call_active: bool,
+    call_started: Option<Instant>,
+    active_utt: Option<u64>,
+    utt_durations: HashMap<u64, f32>,
+    interim: String,
+    interim_language: String,
+    interim_latency_ms: f64,
+    history: Vec<HistoryItem>,
+
+    level_target: f32,
+    level_smooth: f32,
+    levels: Vec<f32>,
+    time: f32,
+
+    banner: Option<(String, Instant)>,
+    copied_tick: Option<Instant>,
+    frames: u64,
+
+    // pill bar state
+    panel: Option<Panel>,
+    window_h: f32,
+    region_h: f32,
+    hwnd: Option<isize>,
+    window_styled: bool,
+    drag_anchor: Option<(i32, i32)>,
+    hotkey: win::HotkeyController,
+    hotkey_cfg: win::HotkeyConfig,
+    hotkey_auto_fallback: bool,
+    hotkey_fallback_idx: usize,
+    hotkey_ok: bool,
+    hotkey_detail: String,
+    hotkey_commit_auto_fallback: bool,
+    hotkey_commit_fallback_idx: usize,
+    hotkey_commit_ok: bool,
+    hotkey_commit_detail: String,
+    capturing_hotkey: Option<HotkeyKind>,
+    capture_hint: Option<String>,
+    capture_prev_fg: isize,
+    // dictation
+    dictation_enabled: bool,
+    auto_enter: bool,
+    append_space: bool,
+    app_log: Option<File>,
+    started: Instant,
+    injected_count: u32,
+}
+
+impl VoiceApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, settings: AppSettings) -> Self {
+        setup_style(&cc.egui_ctx);
+        install_system_fonts(&cc.egui_ctx);
+
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (audio_tx, audio_rx) = mpsc::channel();
+        let slot = new_slot();
+        pipeline::spawn_pipeline(audio_rx, ui_tx.clone(), slot.clone());
+        let worker_cfg = settings.worker.clone();
+        let model_dir = settings.worker.model_dir.clone();
+        asr::spawn_asr_thread(1, worker_cfg.clone(), slot.clone(), ui_tx.clone());
+        let hotkey = win::spawn_hotkey_controller(ui_tx.clone(), win::initial_hotkey_config());
+
+        let app_log = settings.app_log.as_ref().and_then(|p| {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            File::create(p).ok()
+        });
+
+        let devices = audio::list_input_devices().unwrap_or_default();
+        let default_dev = audio::default_input_device_name();
+        let selected = settings
+            .device
+            .as_ref()
+            .and_then(|d| devices.iter().position(|n| n == d))
+            .or_else(|| default_dev.as_ref().and_then(|d| devices.iter().position(|n| n == d)))
+            .unwrap_or(0);
+
+        Self {
+            ui_rx,
+            ui_tx,
+            audio_tx,
+            slot,
+            settings,
+            stream: None,
+            devices,
+            selected,
+            wav_stop: None,
+            worker: Status::Loading,
+            worker_gen: 1,
+            worker_cfg,
+            model_dir,
+            picking_model: false,
+            interim_utt: None,
+            committed_utts: Vec::new(),
+            call_active: false,
+            call_started: None,
+            active_utt: None,
+            utt_durations: HashMap::new(),
+            interim: String::new(),
+            interim_language: String::new(),
+            interim_latency_ms: 0.0,
+            history: Vec::new(),
+            level_target: 0.0,
+            level_smooth: 0.0,
+            levels: Vec::new(),
+            time: 0.0,
+            banner: None,
+            copied_tick: None,
+            frames: 0,
+            panel: None,
+            window_h: COLLAPSED_H,
+            region_h: -1.0,
+            hwnd: None,
+            window_styled: false,
+            drag_anchor: None,
+            hotkey,
+            hotkey_cfg: win::initial_hotkey_config(),
+            hotkey_auto_fallback: true,
+            hotkey_fallback_idx: 0,
+            hotkey_ok: false,
+            hotkey_detail: String::new(),
+            hotkey_commit_auto_fallback: true,
+            hotkey_commit_fallback_idx: 0,
+            hotkey_commit_ok: false,
+            hotkey_commit_detail: String::new(),
+            capturing_hotkey: None,
+            capture_hint: None,
+            capture_prev_fg: 0,
+            dictation_enabled: true,
+            auto_enter: false,
+            append_space: false,
+            app_log,
+            started: Instant::now(),
+            injected_count: 0,
+        }
+    }
+
+    fn log_app(&mut self, msg: &str) {
+        if let Some(f) = self.app_log.as_mut() {
+            let secs = self.started.elapsed().as_secs_f32();
+            let _ = writeln!(f, "[t={secs:8.2}s] {msg}");
+            let _ = f.flush();
+        }
+    }
+
+    fn set_banner(&mut self, msg: impl Into<String>) {
+        self.banner = Some((msg.into(), Instant::now()));
+    }
+
+    fn handle_event(&mut self, ev: UiEvent) {
+        match ev {
+            UiEvent::Worker { gen, state } => {
+                if gen != self.worker_gen {
+                    self.log_app(&format!("stale worker event gen={gen} ignored (current={})", self.worker_gen));
+                    return;
+                }
+                match state {
+                WorkerState::Loading => {
+                    self.worker = Status::Loading;
+                    self.log_app("worker loading");
+                }
+                WorkerState::Ready { device, load_s, .. } => {
+                    self.log_app(&format!("worker ready device={device} load_s={load_s:.2}"));
+                    self.worker = Status::Ready { device, load_s };
+                }
+                WorkerState::Failed(e) => {
+                    self.log_app(&format!("worker failed error={e:?}"));
+                    self.worker = Status::Failed(e.clone());
+                    self.set_banner(format!("模型加载失败：{e}"));
+                }
+                WorkerState::Exited(e) => {
+                    self.log_app(&format!("worker exited detail={e:?}"));
+                    self.worker = Status::Exited(e.clone());
+                    if self.call_active {
+                        self.stop_call();
+                    }
+                    self.set_banner(e);
+                }
+                }
+            }
+            UiEvent::Level(l) => {
+                self.level_target = l.clamp(0.0, 1.0);
+            }
+            UiEvent::SpeechStart { utt } => {
+                self.active_utt = Some(utt);
+                self.interim_utt = None;
+                self.interim.clear();
+                self.interim_language.clear();
+                self.interim_latency_ms = 0.0;
+            }
+            UiEvent::SpeechEnd { utt, duration_s, .. } => {
+                self.utt_durations.insert(utt, duration_s);
+            }
+            UiEvent::Discard { utt } => {
+                self.utt_durations.remove(&utt);
+                self.committed_utts.retain(|u| *u != utt);
+                if self.active_utt == Some(utt) {
+                    self.active_utt = None;
+                    self.interim.clear();
+                    self.interim_language.clear();
+                }
+            }
+            UiEvent::Interim { utt, text, language, elapsed_ms } => {
+                if self.active_utt == Some(utt) {
+                    self.interim = text;
+                    self.interim_utt = Some(utt);
+                    self.interim_language = language;
+                    self.interim_latency_ms = elapsed_ms;
+                }
+            }
+            UiEvent::Final { utt, text, language, elapsed_ms } => {
+                let duration_s = self.utt_durations.remove(&utt).unwrap_or(0.0);
+                if self.active_utt == Some(utt) {
+                    self.active_utt = None;
+                    self.interim_utt = None;
+                    self.interim.clear();
+                    self.interim_language.clear();
+                }
+                let before_committed = self.committed_utts.len();
+                self.committed_utts.retain(|u| *u != utt);
+                let already_committed = self.committed_utts.len() != before_committed;
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    self.log_app(&format!("final utt={utt} empty (ignored)"));
+                    return;
+                }
+                let at = self.call_started.map(|t| t.elapsed()).unwrap_or_default();
+                self.history.push(HistoryItem {
+                    text: text.clone(),
+                    language: language.clone(),
+                    at: fmt_mmss(at),
+                    duration_s,
+                    latency_ms: elapsed_ms,
+                });
+                self.log_app(&format!(
+                    "final utt={utt} text={text:?} lang={language} dur={duration_s:.2}s elapsed_ms={elapsed_ms:.0}"
+                ));
+                if already_committed {
+                    self.log_app(&format!("final utt={utt} already committed via hotkey; skip inject"));
+                } else if self.dictation_enabled {
+                    let outcome = win::inject_text(&text, self.append_space, self.auto_enter);
+                    match &outcome {
+                        win::InjectOutcome::Injected { chars, target } => {
+                            self.injected_count += 1;
+                            self.log_app(&format!(
+                                "inject ok chars={chars} append_space={} auto_enter={} target={target:?}",
+                                self.append_space, self.auto_enter
+                            ));
+                        }
+                        win::InjectOutcome::OwnWindow => {
+                            self.log_app("inject skipped: foreground is this app (own window)");
+                        }
+                        win::InjectOutcome::NoFocusWindow => {
+                            self.log_app("inject skipped: no foreground window");
+                        }
+                        win::InjectOutcome::Disabled => {
+                            self.log_app("inject skipped: unsupported platform");
+                        }
+                        win::InjectOutcome::Failed(e) => {
+                            self.log_app(&format!("inject failed: {e}"));
+                            self.set_banner(format!("注入失败：{e}"));
+                        }
+                    }
+                } else {
+                    self.log_app("inject off: dictation disabled");
+                }
+            }
+            UiEvent::CaptureFlushed => {}
+            UiEvent::WavReplayDone => {
+                if self.call_active {
+                    self.call_active = false;
+                    self.call_started = None;
+                    self.wav_stop = None;
+                }
+            }
+            UiEvent::Error(e) => {
+                self.log_app(&format!("error: {e}"));
+                // transient audio-device overruns are logged only, never shown in the UI
+                if !e.contains("音频流错误") {
+                    self.set_banner(e);
+                }
+            }
+            UiEvent::HotkeyToggle => {
+                self.log_app("hotkey toggle");
+                self.toggle_call();
+            }
+            UiEvent::HotkeyCommit => {
+                self.log_app("hotkey commit");
+                self.commit_interim();
+            }
+            UiEvent::ModelDirPicked(picked) => {
+                self.picking_model = false;
+                match picked {
+                    Some(path) => {
+                        let dir = PathBuf::from(&path);
+                        if dir.join("config.json").is_file() {
+                            self.apply_model_dir(dir);
+                        } else {
+                            self.log_app(&format!("model dir rejected (no config.json): {path}"));
+                            self.set_banner("所选目录不是模型目录（缺少 config.json）");
+                        }
+                    }
+                    None => self.log_app("model dir pick cancelled"),
+                }
+            }
+            UiEvent::HotkeyStatus { kind, ok, label, detail } => {
+                self.log_app(&format!("hotkey status kind={kind:?} ok={ok} label={label:?} detail={detail:?}"));
+                match kind {
+                    HotkeyKind::Toggle => {
+                        let quiet = detail == "已关闭";
+                        self.hotkey_ok = ok;
+                        self.hotkey_detail = detail;
+                        if ok {
+                            self.hotkey_auto_fallback = false;
+                        } else if !quiet
+                            && self.capturing_hotkey.is_none()
+                            && self.hotkey_cfg.toggle.enabled
+                            && self.hotkey_auto_fallback
+                            && self.hotkey_fallback_idx + 1 < win::DEFAULT_TOGGLE.len()
+                        {
+                            self.hotkey_fallback_idx += 1;
+                            let (label, mods, vk) = win::DEFAULT_TOGGLE[self.hotkey_fallback_idx];
+                            self.hotkey_cfg.toggle.label = label.to_string();
+                            self.hotkey_cfg.toggle.mods = mods;
+                            self.hotkey_cfg.toggle.vk = vk;
+                            self.hotkey.update(self.hotkey_cfg.clone());
+                            self.log_app(&format!("hotkey fallback -> {label}"));
+                        }
+                    }
+                    HotkeyKind::Commit => {
+                        let quiet = detail == "已关闭";
+                        self.hotkey_commit_ok = ok;
+                        self.hotkey_commit_detail = detail;
+                        if ok {
+                            self.hotkey_commit_auto_fallback = false;
+                        } else if !quiet
+                            && self.capturing_hotkey.is_none()
+                            && self.hotkey_cfg.commit.enabled
+                            && self.hotkey_commit_auto_fallback
+                            && self.hotkey_commit_fallback_idx + 1 < win::DEFAULT_COMMIT.len()
+                        {
+                            self.hotkey_commit_fallback_idx += 1;
+                            let (label, mods, vk) = win::DEFAULT_COMMIT[self.hotkey_commit_fallback_idx];
+                            self.hotkey_cfg.commit.label = label.to_string();
+                            self.hotkey_cfg.commit.mods = mods;
+                            self.hotkey_cfg.commit.vk = vk;
+                            self.hotkey.update(self.hotkey_cfg.clone());
+                            self.log_app(&format!("commit hotkey fallback -> {label}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Commit hotkey: fill the current interim (pre-final) text into the focused input right now.
+    /// The utterance's eventual final is still added to history but no longer injected twice.
+    fn commit_interim(&mut self) {
+        let text = self.interim.trim().to_string();
+        if text.is_empty() {
+            self.log_app("commit skipped: no interim text");
+            return;
+        }
+        if !self.dictation_enabled {
+            self.log_app("commit skipped: dictation disabled");
+            return;
+        }
+        let utt = self.interim_utt.or(self.active_utt);
+        let outcome = win::inject_text(&text, false, false);
+        match &outcome {
+            win::InjectOutcome::Injected { chars, target } => {
+                self.injected_count += 1;
+                if let Some(u) = utt {
+                    if !self.committed_utts.contains(&u) {
+                        self.committed_utts.push(u);
+                    }
+                }
+                self.log_app(&format!("commit ok chars={chars} utt={utt:?} target={target:?}"));
+            }
+            win::InjectOutcome::OwnWindow => self.log_app("commit skipped: foreground is this app (own window)"),
+            win::InjectOutcome::NoFocusWindow => self.log_app("commit skipped: no foreground window"),
+            win::InjectOutcome::Disabled => self.log_app("commit skipped: unsupported platform"),
+            win::InjectOutcome::Failed(e) => {
+                self.log_app(&format!("commit failed: {e}"));
+                self.set_banner(format!("注入失败：{e}"));
+            }
+        }
+    }
+
+    fn begin_hotkey_capture(&mut self, kind: HotkeyKind) {
+        self.capturing_hotkey = Some(kind);
+        self.capture_hint = None;
+        if self.capture_prev_fg == 0 {
+            self.capture_prev_fg = win::foreground_window();
+        }
+        // temporarily release both global hotkeys so the pressed combo is recorded, not swallowed
+        let mut quiet = self.hotkey_cfg.clone();
+        quiet.toggle.enabled = false;
+        quiet.commit.enabled = false;
+        self.hotkey.update(quiet);
+        let focused = self.hwnd.map(win::focus_window).unwrap_or(false);
+        self.log_app(&format!("hotkey capture start kind={kind:?} focused={focused}"));
+    }
+
+    fn end_hotkey_capture(&mut self, why: &str) {
+        if self.capturing_hotkey.take().is_none() {
+            return;
+        }
+        self.capture_hint = None;
+        self.log_app(&format!(
+            "hotkey capture end ({why}) toggle={} commit={}",
+            self.hotkey_cfg.toggle.label, self.hotkey_cfg.commit.label
+        ));
+        // give focus back to the window the user was working in, then re-arm the hotkeys
+        let prev = self.capture_prev_fg;
+        self.capture_prev_fg = 0;
+        win::restore_foreground(prev);
+        if let Some(h) = self.hwnd {
+            win::ensure_no_activate(h);
+        }
+        self.hotkey.update(self.hotkey_cfg.clone());
+    }
+
+    fn pick_model_dir(&mut self) {
+        if self.picking_model {
+            return;
+        }
+        self.picking_model = true;
+        self.log_app("model dir picker opened");
+        let tx = self.ui_tx.clone();
+        let start = self.model_dir.clone();
+        let _ = std::thread::Builder::new().name("pick-model-dir".into()).spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("选择 Qwen3-ASR 模型目录")
+                .set_directory(&start)
+                .pick_folder();
+            let _ = tx.send(UiEvent::ModelDirPicked(picked.map(|p| p.to_string_lossy().to_string())));
+        });
+    }
+
+    /// Switch to a new model directory: persist it, stop the old sidecar, and respawn the worker.
+    fn apply_model_dir(&mut self, dir: PathBuf) {
+        if self.call_active {
+            self.stop_call();
+        }
+        let old = self.model_dir.clone();
+        if old == dir && matches!(self.worker, Status::Ready { .. }) {
+            self.log_app("model dir unchanged");
+            return;
+        }
+        self.log_app(&format!("model dir change: {} -> {}", old.display(), dir.display()));
+        if let Some(cf) = self.settings.config_file.as_ref() {
+            let body = serde_json::json!({ "model_dir": dir.to_string_lossy() });
+            if let Some(parent) = cf.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(cf, serde_json::to_vec_pretty(&body).unwrap_or_default()) {
+                Ok(()) => self.log_app(&format!("settings saved model_dir -> {}", cf.display())),
+                Err(e) => self.log_app(&format!("settings save failed: {e}")),
+            }
+        }
+        let old_gen = self.worker_gen;
+        {
+            let (lock, cv) = &*self.slot;
+            if let Ok(mut sl) = lock.lock() {
+                sl.stop_gen = old_gen;
+                sl.finals.clear();
+                sl.partial = None;
+                cv.notify_all();
+            }
+        }
+        self.worker_gen += 1;
+        self.worker = Status::Loading;
+        self.banner = None;
+        self.model_dir = dir.clone();
+        self.worker_cfg.model_dir = dir;
+        let gen = self.worker_gen;
+        self.log_app(&format!("worker respawn gen={gen} model={}", self.worker_cfg.model_dir.display()));
+        asr::spawn_asr_thread(gen, self.worker_cfg.clone(), self.slot.clone(), self.ui_tx.clone());
+    }
+
+    fn toggle_call(&mut self) {
+        if self.call_active {
+            self.stop_call();
+        } else {
+            self.start_call();
+        }
+    }
+
+    fn start_call(&mut self) {
+        if matches!(self.worker, Status::Failed(_) | Status::Exited(_)) {
+            self.set_banner("模型进程不可用，请重启应用");
+            return;
+        }
+        if let Some(wav) = self.settings.wav.clone() {
+            let stop = Arc::new(AtomicBool::new(false));
+            pipeline::spawn_wav_feeder(wav, self.audio_tx.clone(), self.ui_tx.clone(), stop.clone());
+            self.wav_stop = Some(stop);
+            self.call_active = true;
+            self.call_started = Some(Instant::now());
+            self.banner = None;
+            self.log_app("call start (wav replay)");
+            return;
+        }
+        let Some(name) = self.devices.get(self.selected).cloned() else {
+            self.set_banner("未检测到麦克风：请接入输入设备，或用 --wav <文件> 回放测试");
+            return;
+        };
+        match audio::start_capture(&name, self.audio_tx.clone()) {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                self.call_active = true;
+                self.call_started = Some(Instant::now());
+                self.banner = None;
+                self.log_app(&format!("call start device={name:?}"));
+            }
+            Err(e) => {
+                self.log_app(&format!("call start failed: {e}"));
+                self.set_banner(e);
+            }
+        }
+    }
+
+    fn stop_call(&mut self) {
+        if let Some(stop) = self.wav_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.stream = None; // dropping the stream stops capture
+        let _ = self.audio_tx.send(AudioMsg::Flush);
+        self.call_active = false;
+        self.call_started = None;
+        self.level_target = 0.0;
+        self.log_app("call stop (hangup)");
+    }
+
+    fn refresh_devices(&mut self) {
+        match audio::list_input_devices() {
+            Ok(list) => {
+                self.log_app(&format!("refresh devices count={} list={list:?}", list.len()));
+                let prev = self.devices.get(self.selected).cloned();
+                self.devices = list;
+                if self.devices.is_empty() {
+                    self.selected = 0;
+                } else {
+                    let default_dev = audio::default_input_device_name();
+                    self.selected = prev
+                        .and_then(|p| self.devices.iter().position(|n| n == &p))
+                        .or_else(|| default_dev.and_then(|d| self.devices.iter().position(|n| n == &d)))
+                        .unwrap_or(0);
+                }
+            }
+            Err(e) => self.set_banner(e),
+        }
+    }
+
+    fn copy_all(&mut self, ctx: &egui::Context) {
+        if self.history.is_empty() {
+            return;
+        }
+        let all = self.history.iter().map(|h| h.text.as_str()).collect::<Vec<_>>().join("\n");
+        ctx.copy_text(all);
+        self.copied_tick = Some(Instant::now());
+        self.log_app(&format!("copy_all lines={}", self.history.len()));
+    }
+
+    fn target_window_height(&self) -> f32 {
+        match self.panel {
+            None => COLLAPSED_H,
+            Some(Panel::History) => HISTORY_TOTAL_H,
+            Some(Panel::Settings) => SETTINGS_TOTAL_H,
+        }
+    }
+
+    fn write_ui_dump(&self, path: &std::path::Path) {
+        let worker = match &self.worker {
+            Status::Loading => "loading".to_string(),
+            Status::Ready { device, load_s } => format!("ready device={device} load_s={load_s:.2}"),
+            Status::Failed(e) => format!("failed error={e}"),
+            Status::Exited(e) => format!("exited detail={e}"),
+        };
+        let panel = match self.panel {
+            None => "none",
+            Some(Panel::History) => "history",
+            Some(Panel::Settings) => "settings",
+        };
+        let mut lines = Vec::new();
+        lines.push("app=voice-studio".to_string());
+        lines.push("window_mode=capsule".to_string());
+        lines.push(format!("window_size_requested={}x{}", COLLAPSED_W, self.window_h));
+        lines.push(format!("hwnd_styled={}", self.hwnd.map(|h| format!("0x{h:X}")).unwrap_or_default()));
+        lines.push(format!("panel={panel}"));
+        lines.push(format!("worker={worker}"));
+        lines.push(format!(
+            "hotkey ok={} enabled={} label={} detail={} commit_ok={} commit_enabled={} commit_label={}",
+            self.hotkey_ok,
+            self.hotkey_cfg.toggle.enabled,
+            self.hotkey_cfg.toggle.label,
+            self.hotkey_detail,
+            self.hotkey_commit_ok,
+            self.hotkey_cfg.commit.enabled,
+            self.hotkey_cfg.commit.label
+        ));
+        lines.push(format!(
+            "dictation_enabled={} auto_enter={} append_space={} injected_count={}",
+            self.dictation_enabled, self.auto_enter, self.append_space, self.injected_count
+        ));
+        lines.push(format!("devices={}", self.devices.join(" | ")));
+        lines.push(format!("selected_device={}", self.devices.get(self.selected).cloned().unwrap_or_default()));
+        lines.push(format!(
+            "wav_mode={}",
+            self.settings.wav.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+        ));
+        lines.push(format!("call_button={}", if self.call_active { "挂断" } else { "呼叫" }));
+        lines.push("labels=Voice Studio|消息|历史|复制|清空|输入设备|刷新|退出应用|听写模式（定稿文字输入到光标所在窗口）|自动回车|句末加空格|全局热键|已注册|已关闭|还没有消息".to_string());
+        lines.push(format!("history_count={}", self.history.len()));
+        for (i, h) in self.history.iter().enumerate() {
+            lines.push(format!("history[{i}]={} | {} | {:.1}s | {}", h.text, h.language, h.duration_s, h.at));
+        }
+        lines.push(format!("interim={}", self.interim));
+        lines.push(format!("active_utt={}", self.active_utt.map(|u| u.to_string()).unwrap_or_else(|| "-".to_string())));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, lines.join("\n") + "\n");
+    }
+
+    fn draw_history_panel(&mut self, ui: &mut egui::Ui) {
+        ui.set_width(ui.available_width());
+        ui.set_height(ui.available_height());
+        let live = !self.interim.is_empty() || self.active_utt.is_some();
+        egui::ScrollArea::vertical()
+            .id_salt("messages")
+            .auto_shrink([false, false])
+            .max_height(ui.available_height())
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if self.history.is_empty() && !live {
+                    ui.add_space(52.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("还没有消息").size(14.0).color(MUTED));
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("点麦克风或按 {}，开始说话", self.hotkey_cfg.toggle.label))
+                                .size(12.0)
+                                .color(FAINT),
+                        );
+                    });
+                }
+                // messages are compact, shrink-wrapped bubbles aligned to the right
+                for item in &self.history {
+                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        egui::Frame::new()
+                            .fill(MSG_AMBER)
+                            .corner_radius(22.0)
+                            .inner_margin(Margin::symmetric(16, 10))
+                            .show(ui, |ui| {
+                                ui.set_max_width(400.0);
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&item.text).size(15.0).color(MSG_INK));
+                                });
+                            });
+                    });
+                    ui.add_space(8.0);
+                }
+                if live {
+                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        let dots = ".".repeat(1 + ((self.time * 2.5) as usize) % 3);
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(60, 43, 16))
+                            .corner_radius(22.0)
+                            .inner_margin(Margin::symmetric(16, 10))
+                            .show(ui, |ui| {
+                                ui.set_max_width(400.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    if self.interim.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!("正在识别{dots}"))
+                                                .size(15.0)
+                                                .color(Color32::from_rgb(255, 226, 178)),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(&self.interim)
+                                                .size(15.0)
+                                                .color(Color32::from_rgb(255, 234, 194)),
+                                        );
+                                    }
+                                });
+                            });
+                    });
+                    ui.add_space(8.0);
+                }
+            });
+    }
+
+    fn draw_history_footer(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut do_copy = false;
+        let mut do_clear = false;
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new(format!("历史 {} 句", self.history.len())).size(11.5).color(FAINT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let copied = self.copied_tick.map(|t| t.elapsed() < Duration::from_millis(1500)).unwrap_or(false);
+                let copy_label = if copied { "已复制" } else { "复制" };
+                if ui.add_enabled(!self.history.is_empty(), ghost_button(copy_label)).clicked() {
+                    do_copy = true;
+                }
+                if ui.add_enabled(!self.history.is_empty(), ghost_button("清空")).clicked() {
+                    do_clear = true;
+                }
+            });
+        });
+        if do_copy {
+            self.copy_all(&ctx);
+        }
+        if do_clear {
+            self.history.clear();
+            self.log_app("history cleared");
+        }
+    }
+
+    fn draw_settings_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut do_refresh = false;
+        let mut do_quit = false;
+        let mut toggle_hotkey_to: Option<bool> = None;
+        let mut toggle_commit_to: Option<bool> = None;
+        let mut focus_capture: Option<HotkeyKind> = None;
+        let mut do_pick_model = false;
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+
+        // keyboard capture: while a hotkey field holds focus, the next combo pressed becomes the hotkey
+        if let Some(kind) = self.capturing_hotkey {
+            let id = hotkey_field_id(kind);
+            if !ui.memory(|m| m.has_focus(id)) {
+                self.end_hotkey_capture("focus lost");
+            } else {
+                let mut captured: Option<(String, u32, u32)> = None;
+                let mut cancel = false;
+                let mut need_mod = false;
+                ui.input(|i| {
+                    for ev in &i.events {
+                        if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+                            if *key == egui::Key::Escape {
+                                cancel = true;
+                                continue;
+                            }
+                            if let Some((name, vk)) = win::key_name_vk(*key) {
+                                if modifiers.ctrl || modifiers.alt {
+                                    let (label, mods) =
+                                        win::compose_hotkey(modifiers.ctrl, modifiers.alt, modifiers.shift, name);
+                                    captured = Some((label, mods, vk));
+                                } else {
+                                    need_mod = true;
+                                }
+                            }
+                        }
+                    }
+                });
+                if cancel {
+                    self.end_hotkey_capture("Esc");
+                } else if let Some((label, mods, vk)) = captured {
+                    match kind {
+                        HotkeyKind::Toggle => {
+                            self.hotkey_cfg.toggle.label = label.clone();
+                            self.hotkey_cfg.toggle.mods = mods;
+                            self.hotkey_cfg.toggle.vk = vk;
+                            self.hotkey_cfg.toggle.enabled = true;
+                            self.hotkey_auto_fallback = false;
+                            self.hotkey_detail = String::new();
+                        }
+                        HotkeyKind::Commit => {
+                            self.hotkey_cfg.commit.label = label.clone();
+                            self.hotkey_cfg.commit.mods = mods;
+                            self.hotkey_cfg.commit.vk = vk;
+                            self.hotkey_cfg.commit.enabled = true;
+                            self.hotkey_commit_auto_fallback = false;
+                            self.hotkey_commit_detail = String::new();
+                        }
+                    }
+                    ui.memory_mut(|m| m.surrender_focus(id));
+                    self.end_hotkey_capture(&format!("captured kind={kind:?} label={label} mods=0x{mods:X} vk=0x{vk:X}"));
+                } else if need_mod {
+                    self.capture_hint = Some("需同时按住 Ctrl 或 Alt".to_string());
+                }
+            }
+        }
+
+        // Group 1 — input device (System Settings style: grouped rounded cards)
+        settings_header(ui, "输入设备", true);
+        settings_group(ui, 36.0, |ui| {
+            settings_row(ui, 36.0, |ui| {
+                ui.label(RichText::new("输入设备").size(13.0).color(SF_LABEL));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(wav) = &self.settings.wav {
+                        let name = wav
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| wav.display().to_string());
+                        ui.label(RichText::new(format!("回放 · {name}")).size(12.5).color(SF_SECONDARY));
+                    } else {
+                        if ui.add(apple_button("刷新", false)).clicked() {
+                            do_refresh = true;
+                        }
+                        ui.add_space(4.0);
+                        let selected_text = self
+                            .devices
+                            .get(self.selected)
+                            .cloned()
+                            .unwrap_or_else(|| "（无设备）".to_string());
+                        let mut picked: Option<(usize, String)> = None;
+                        egui::ComboBox::from_id_salt("input_device")
+                            .width(220.0)
+                            .selected_text(RichText::new(selected_text).size(12.5).color(SF_LABEL))
+                            .show_ui(ui, |ui| {
+                                if self.devices.is_empty() {
+                                    ui.label(RichText::new("（无设备）").size(12.5).color(SF_TERTIARY));
+                                }
+                                for (i, name) in self.devices.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(self.selected == i, RichText::new(name).size(12.5).color(SF_LABEL))
+                                        .clicked()
+                                    {
+                                        self.selected = i;
+                                        picked = Some((i, name.clone()));
+                                    }
+                                }
+                            });
+                        if let Some((i, name)) = picked {
+                            self.log_app(&format!("select device index={i} name={name:?}"));
+                        }
+                    }
+                });
+            });
+        });
+
+        // Group — model directory (defaults to <project>/models/Qwen3-ASR-1.7B, user-pickable)
+        settings_header(ui, "模型", false);
+        settings_group(ui, 36.0, |ui| {
+            settings_row(ui, 36.0, |ui| {
+                ui.label(RichText::new("模型目录").size(13.0).color(SF_LABEL));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let btn_label = if self.picking_model { "选择中…" } else { "选择…" };
+                    if ui.add_enabled(!self.picking_model, apple_button(btn_label, false)).clicked() {
+                        do_pick_model = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(short_path(&self.model_dir)).size(12.0).color(SF_SECONDARY))
+                            .truncate(),
+                    );
+                });
+            });
+        });
+
+        // Group 2 — dictation switches
+        settings_header(ui, "听写", false);
+        settings_group(ui, 110.0, |ui| {
+            toggle_row(ui, "听写模式", &mut self.dictation_enabled, "dictation");
+            settings_separator(ui);
+            toggle_row(ui, "自动回车", &mut self.auto_enter, "enter");
+            settings_separator(ui);
+            toggle_row(ui, "句末加空格", &mut self.append_space, "space");
+        });
+
+        // Group 3 — global hotkeys: click a field and press your own combo (no dropdowns)
+        settings_header(ui, "全局热键", false);
+        settings_group(ui, 147.0, |ui| {
+            settings_row(ui, 36.0, |ui| {
+                let before = self.hotkey_cfg.toggle.enabled;
+                ui.label(RichText::new("开始/停止热键").size(13.0).color(SF_LABEL));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let _ = apple_toggle(ui, "hotkey", &mut self.hotkey_cfg.toggle.enabled);
+                });
+                if before != self.hotkey_cfg.toggle.enabled {
+                    toggle_hotkey_to = Some(self.hotkey_cfg.toggle.enabled);
+                }
+            });
+            settings_separator(ui);
+            settings_row(ui, 36.0, |ui| {
+                ui.label(RichText::new("开始/停止快捷键").size(13.0).color(SF_LABEL));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let capturing = self.capturing_hotkey == Some(HotkeyKind::Toggle);
+                    let resp = hotkey_field(
+                        ui,
+                        HotkeyKind::Toggle,
+                        capturing,
+                        &self.hotkey_cfg.toggle.label,
+                        self.hotkey_cfg.toggle.enabled,
+                    );
+                    if resp.clicked() {
+                        focus_capture = Some(HotkeyKind::Toggle);
+                    }
+                    ui.add_space(8.0);
+                    let (st, sc) = hotkey_status(
+                        capturing,
+                        &self.capture_hint,
+                        self.hotkey_cfg.toggle.enabled,
+                        self.hotkey_ok,
+                        &self.hotkey_detail,
+                    );
+                    ui.label(RichText::new(st).size(12.0).color(sc));
+                });
+            });
+            settings_separator(ui);
+            settings_row(ui, 36.0, |ui| {
+                let before = self.hotkey_cfg.commit.enabled;
+                ui.label(RichText::new("预交上屏热键").size(13.0).color(SF_LABEL));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let _ = apple_toggle(ui, "hotkey_commit", &mut self.hotkey_cfg.commit.enabled);
+                });
+                if before != self.hotkey_cfg.commit.enabled {
+                    toggle_commit_to = Some(self.hotkey_cfg.commit.enabled);
+                }
+            });
+            settings_separator(ui);
+            settings_row(ui, 36.0, |ui| {
+                ui.label(RichText::new("上屏快捷键").size(13.0).color(SF_LABEL));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let capturing = self.capturing_hotkey == Some(HotkeyKind::Commit);
+                    let resp = hotkey_field(
+                        ui,
+                        HotkeyKind::Commit,
+                        capturing,
+                        &self.hotkey_cfg.commit.label,
+                        self.hotkey_cfg.commit.enabled,
+                    );
+                    if resp.clicked() {
+                        focus_capture = Some(HotkeyKind::Commit);
+                    }
+                    ui.add_space(8.0);
+                    let (st, sc) = hotkey_status(
+                        capturing,
+                        &self.capture_hint,
+                        self.hotkey_cfg.commit.enabled,
+                        self.hotkey_commit_ok,
+                        &self.hotkey_commit_detail,
+                    );
+                    ui.label(RichText::new(st).size(12.0).color(sc));
+                });
+            });
+        });
+
+        // Footer — status line on the left, destructive quit on the right
+        ui.add_space(6.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add_space(2.0);
+                let banner_txt = self
+                    .banner
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(8))
+                    .map(|(m, _)| m.clone());
+                let (text, color) = if let Some(m) = banner_txt {
+                    (m, AMBER)
+                } else {
+                    match &self.worker {
+                        Status::Loading => ("模型加载中…".to_string(), SF_SECONDARY),
+                        Status::Ready { device, .. } => (
+                            format!("模型就绪 · {} · 已注入 {} 次", short_device(device), self.injected_count),
+                            SF_SECONDARY,
+                        ),
+                        Status::Failed(_) => ("模型加载失败".to_string(), SF_RED),
+                        Status::Exited(_) => ("模型已退出".to_string(), SF_RED),
+                    }
+                };
+                ui.label(RichText::new(text).size(11.5).color(color));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(apple_button("退出应用", true)).clicked() {
+                        do_quit = true;
+                    }
+                });
+            },
+        );
+
+        if do_refresh {
+            self.refresh_devices();
+        }
+        if do_pick_model {
+            self.pick_model_dir();
+        }
+        if let Some(kind) = focus_capture {
+            ui.memory_mut(|m| m.request_focus(hotkey_field_id(kind)));
+            self.begin_hotkey_capture(kind);
+        } else if self.capturing_hotkey.is_some() && ui.input(|i| i.pointer.any_click()) {
+            self.end_hotkey_capture("click elsewhere");
+        }
+        if let Some(on) = toggle_hotkey_to {
+            self.hotkey_auto_fallback = on;
+            self.hotkey_detail = String::new();
+            self.hotkey.update(self.hotkey_cfg.clone());
+            self.log_app(&format!("hotkey toggle enabled={on} label={}", self.hotkey_cfg.toggle.label));
+        }
+        if let Some(on) = toggle_commit_to {
+            self.hotkey_commit_auto_fallback = on;
+            self.hotkey_commit_detail = String::new();
+            self.hotkey.update(self.hotkey_cfg.clone());
+            self.log_app(&format!("commit hotkey toggle enabled={on} label={}", self.hotkey_cfg.commit.label));
+        }
+        if do_quit {
+            self.log_app("quit requested from settings panel");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn draw_all(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut do_toggle = false;
+        let mut do_stop = false;
+        let mut do_history = false;
+        let mut do_settings = false;
+
+        let painter = ui.painter().clone();
+        // One borderless rounded card fills the window: the pill when collapsed, the pill plus
+        // message/settings body when a panel is open. The window is transparent and clipped to
+        // the same rounded shape by a Win32 region, so no rectangular backdrop ever shows.
+        let card = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(PILL_W, self.window_h.max(PILL_H)));
+        let card_radius = if self.panel.is_some() {
+            egui::CornerRadius { nw: CARD_RADIUS as u8, ne: CARD_RADIUS as u8, sw: 34, se: 34 }
+        } else {
+            egui::CornerRadius::same(CARD_RADIUS as u8)
+        };
+        painter.rect_filled(card, card_radius, PILL_BG);
+        let pill_area = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(PILL_W, PILL_H));
+
+        // hit regions (window-local points)
+        let toggle_rect = Rect::from_center_size(Pos2::new(45.0, 42.0), Vec2::new(54.0, 34.0));
+        // four circular buttons: same diameter (BTN_R), same hit area, 54px pitch
+        let gear_rect = Rect::from_center_size(Pos2::new(337.0, 42.0), Vec2::splat(50.0));
+        let chat_rect = Rect::from_center_size(Pos2::new(391.0, 42.0), Vec2::splat(50.0));
+        let mic_rect = Rect::from_center_size(Pos2::new(445.0, 42.0), Vec2::splat(50.0));
+        let hang_rect = Rect::from_center_size(Pos2::new(499.0, 42.0), Vec2::splat(50.0));
+
+        // The whole pill is a drag handle; buttons are registered afterwards and sit on top.
+        // No hover text bubbles over the capsule — only cursor feedback.
+        let r_drag = ui
+            .interact(pill_area, egui::Id::unique("pill_drag"), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Grab);
+        let r_toggle = ui
+            .interact(toggle_rect, egui::Id::unique("pill_toggle"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let r_gear = ui
+            .interact(gear_rect, egui::Id::unique("pill_gear"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let r_chat = ui
+            .interact(chat_rect, egui::Id::unique("pill_chat"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let r_mic = ui
+            .interact(mic_rect, egui::Id::unique("pill_mic"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let r_hang = ui
+            .interact(hang_rect, egui::Id::unique("pill_hang"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        // ---- manual dragging (works without window activation) ----
+        if r_drag.drag_started() {
+            if let (Some((cx, cy)), Some((wx, wy))) = (win::cursor_pos(), self.hwnd.and_then(win::window_pos)) {
+                self.drag_anchor = Some((wx - cx, wy - cy));
+            }
+        }
+        if r_drag.dragged() {
+            if let (Some((ax, ay)), Some((cx, cy)), Some(h)) = (self.drag_anchor, win::cursor_pos(), self.hwnd) {
+                win::move_window(h, cx + ax, cy + ay);
+            }
+        }
+        if r_drag.drag_stopped() {
+            self.drag_anchor = None;
+        }
+
+        // ---- status block: orange & equalizer while listening, calm neutral tile when idle ----
+        let listening = self.call_active;
+        let now = self.time;
+        let ink = Color32::from_rgb(26, 20, 8);
+        let toggle_hovered = r_toggle.hovered() || r_mic.hovered();
+        let toggle_pressed = r_toggle.is_pointer_button_down_on() || r_mic.is_pointer_button_down_on();
+        let (th, _, tp) = btn_state(ctx, "status_block", toggle_hovered, false, toggle_pressed);
+        let toggle_rect = toggle_rect.expand(-1.2 * tp);
+        if listening {
+            for k in 0..2 {
+                let phase = ((now * 1.5 + k as f32 * 0.5) % 1.0 + 1.0) % 1.0;
+                let spread = phase * 6.0;
+                let alpha = (1.0 - phase) * 0.34;
+                painter.rect_filled(toggle_rect.expand(spread), 17.0 + spread, ORANGE.gamma_multiply(alpha));
+            }
+            let pulse = 0.5 + 0.5 * (now * 5.2).sin();
+            let base_col = mix(ORANGE, Color32::from_rgb(255, 190, 72), pulse * 0.6);
+            let toggle_fill = mix(base_col, Color32::WHITE, 0.16 * th).gamma_multiply(1.0 - 0.08 * tp);
+            painter.rect_filled(toggle_rect, 17.0, toggle_fill);
+            // two ink bars behaving like a tiny equalizer while recording
+            let h1 = 8.6 + 6.6 * (0.5 + 0.5 * (now * 6.2).sin());
+            let h2 = 8.6 + 6.6 * (0.5 + 0.5 * (now * 6.2 + 2.3).sin());
+            painter.rect_filled(Rect::from_center_size(Pos2::new(37.0, 42.0), Vec2::new(5.0, h1)), 2.5, ink);
+            painter.rect_filled(Rect::from_center_size(Pos2::new(53.0, 42.0), Vec2::new(5.0, h2)), 2.5, ink);
+        } else {
+            // idle: no orange and no glow — a quiet neutral tile with a single soft dot
+            let breath = 0.5 + 0.5 * (now * 1.6).sin();
+            let base = mix(SF_CELL, Color32::from_rgb(58, 58, 62), breath * 0.6);
+            let fill = mix(base, Color32::WHITE, 0.10 * th).gamma_multiply(1.0 - 0.08 * tp);
+            painter.rect_filled(toggle_rect, 17.0, fill);
+            painter.circle_filled(Pos2::new(45.0, 42.0), 4.4 + 0.7 * breath, SF_SECONDARY);
+        }
+
+        // ---- waveform: orange -> yellow while listening, muted grey while idle ----
+        let bars = 19usize;
+        let bx0 = 86.0f32;
+        let bx1 = 240.0f32;
+        let gap = (bx1 - bx0) / bars as f32;
+        let mut lv = vec![0f32; bars];
+        let n = self.levels.len().min(bars);
+        if n > 0 {
+            for (k, v) in self.levels[self.levels.len() - n..].iter().enumerate() {
+                lv[bars - n + k] = *v;
+            }
+        }
+        for (i, v) in lv.iter().enumerate() {
+            let i_f = i as f32;
+            let t01 = i_f / (bars - 1) as f32;
+            let (h, col) = if listening {
+                // live level + a travelling shimmer keeps the bars flowing between syllables
+                let v = v.clamp(0.0, 1.0);
+                let shimmer = 0.5 + 0.5 * (now * 5.6 - i_f * 0.52).sin();
+                let h = 5.0 + v.powf(0.6) * 30.0 + shimmer * (4.0 + 6.0 * v);
+                (h, mix(ORANGE, YELLOW, t01))
+            } else {
+                // idle: muted neutral bars with one slow wave drifting left -> right
+                let x1 = ((now * 0.35) % 1.6) - 0.3;
+                let bump = |x: f32| (-((t01 - x) * 5.0).powi(2)).exp();
+                let env = bump(x1) * 0.8 + 0.10;
+                let h = 4.0 + env.min(1.0) * 11.0;
+                let col = mix(Color32::from_rgb(82, 86, 94), Color32::from_rgb(112, 117, 126), t01)
+                    .gamma_multiply(0.60 + 0.40 * env.min(1.0));
+                (h, col)
+            };
+            let x = bx0 + gap * (i_f + 0.5);
+            let bar = Rect::from_center_size(Pos2::new(x, 42.0), Vec2::new(4.2, h.min(42.0)));
+            painter.rect_filled(bar, 2.1, col);
+        }
+
+        // ---- circular buttons: one diameter, one icon box, one gentle motion language ----
+        let gear_on = self.panel == Some(Panel::Settings);
+        let chat_on = self.panel == Some(Panel::History);
+        draw_round_button(
+            ctx,
+            &painter,
+            "gear",
+            Pos2::new(337.0, 42.0),
+            r_gear.hovered(),
+            gear_on,
+            r_gear.is_pointer_button_down_on(),
+            |p, c, s, col| draw_gear(p, c, s, col),
+        );
+        draw_round_button(
+            ctx,
+            &painter,
+            "chat",
+            Pos2::new(391.0, 42.0),
+            r_chat.hovered(),
+            chat_on,
+            r_chat.is_pointer_button_down_on(),
+            |p, c, s, col| draw_chat(p, c, s, col),
+        );
+        draw_round_button(
+            ctx,
+            &painter,
+            "mic",
+            Pos2::new(445.0, 42.0),
+            r_mic.hovered(),
+            listening,
+            r_mic.is_pointer_button_down_on(),
+            |p, c, s, col| draw_mic(p, c, s, col),
+        );
+        // end-call red circle with white xmark (as in the prototype); green start-call when idle
+        let call_c = Pos2::new(499.0, 42.0);
+        let call_pressed = r_hang.is_pointer_button_down_on();
+        let (ch, _, cp) = btn_state(ctx, "call", r_hang.hovered(), false, call_pressed);
+        let call_r = BTN_R - 1.2 * cp;
+        let call_dim = 1.0 - 0.08 * cp;
+        if listening {
+            painter.circle_filled(call_c, call_r, mix(RED, RED_HOVER, ch).gamma_multiply(call_dim));
+            draw_xmark(&painter, call_c, 1.0 - 0.05 * cp, Color32::WHITE);
+        } else {
+            let green = mix(SF_SWITCH_ON, Color32::from_rgb(74, 217, 112), ch);
+            painter.circle_filled(call_c, call_r, green.gamma_multiply(call_dim));
+            draw_handset(&painter, call_c, 1.0 - 0.05 * cp, Color32::WHITE, true);
+        }
+
+        // ---- clicks ----
+        if r_toggle.clicked() || r_mic.clicked() {
+            do_toggle = true;
+        }
+        if r_gear.clicked() {
+            do_settings = true;
+        }
+        if r_chat.clicked() {
+            do_history = true;
+        }
+        if r_hang.clicked() {
+            if listening {
+                do_stop = true;
+            } else {
+                do_toggle = true;
+            }
+        }
+
+        // ---- expandable body inside the same card ----
+        let want_h = self.target_window_height();
+        if (self.window_h - want_h).abs() > 0.5 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(COLLAPSED_W, want_h)));
+            self.window_h = want_h;
+        }
+        if let Some(h) = self.hwnd {
+            if (self.region_h - want_h).abs() > 0.5 {
+                win::set_pill_region(h, PILL_W as i32, want_h as i32, CARD_RADIUS as i32);
+                self.region_h = want_h;
+                self.log_app(&format!("window region updated h={want_h}"));
+            }
+        }
+        let body_x = 18.0;
+        let body_w = PILL_W - 36.0;
+        let body_y = PILL_H + CARD_TOP_GAP;
+        match self.panel {
+            Some(Panel::History) => {
+                let list_rect = Rect::from_min_size(Pos2::new(body_x, body_y), Vec2::new(body_w, HISTORY_LIST_H));
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(list_rect).layout(Layout::top_down(Align::Min)),
+                    |ui| self.draw_history_panel(ui),
+                );
+                let footer_rect = Rect::from_min_size(
+                    Pos2::new(body_x, body_y + HISTORY_LIST_H + 4.0),
+                    Vec2::new(body_w, HISTORY_FOOTER_H),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(footer_rect).layout(Layout::left_to_right(Align::Center)),
+                    |ui| self.draw_history_footer(ui),
+                );
+            }
+            Some(Panel::Settings) => {
+                let body_rect = Rect::from_min_size(Pos2::new(body_x, body_y), Vec2::new(body_w, SETTINGS_BODY_H));
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)),
+                    |ui| self.draw_settings_panel(ui),
+                );
+            }
+            None => {}
+        }
+
+        if do_history {
+            self.panel = if self.panel == Some(Panel::History) { None } else { Some(Panel::History) };
+            self.log_app(&format!("panel -> {:?}", self.panel));
+        }
+        if do_settings {
+            self.panel = if self.panel == Some(Panel::Settings) { None } else { Some(Panel::Settings) };
+            self.log_app(&format!("panel -> {:?}", self.panel));
+        }
+        if do_toggle {
+            self.toggle_call();
+        }
+        if do_stop {
+            self.stop_call();
+        }
+    }
+}
+
+impl eframe::App for VoiceApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        if !self.window_styled {
+            self.window_styled = true;
+            match win::make_no_activate(win::WINDOW_TITLE) {
+                Ok(hwnd) => {
+                    self.hwnd = Some(hwnd);
+                    self.log_app(&format!("window styled: hwnd=0x{hwnd:X} exstyle=NOACTIVATE|TOOLWINDOW"));
+                }
+                Err(e) => {
+                    self.log_app(&format!("window style failed: {e}"));
+                    self.set_banner(format!("无焦点样式失败：{e}"));
+                }
+            }
+        }
+        // winit may overwrite the extended style with its cached flags; keep our bits applied.
+        if let Some(h) = self.hwnd {
+            if self.frames < 180 || self.frames % 30 == 0 {
+                if win::ensure_no_activate(h) {
+                    self.log_app(&format!("re-applied NOACTIVATE|TOOLWINDOW exstyle at frame {}", self.frames));
+                }
+            }
+        }
+
+        while let Ok(ev) = self.ui_rx.try_recv() {
+            self.handle_event(ev);
+        }
+        self.time = ctx.input(|i| i.time) as f32;
+
+        // smooth VU level and keep a rolling window for the waveform
+        self.level_smooth += (self.level_target - self.level_smooth) * 0.35;
+        if self.level_smooth < 0.001 {
+            self.level_smooth = 0.0;
+        }
+        if self.call_active {
+            self.levels.push(self.level_smooth);
+            while self.levels.len() > 48 {
+                self.levels.remove(0);
+            }
+        }
+        if let Some((_, at)) = &self.banner {
+            if at.elapsed() > Duration::from_secs(8) {
+                self.banner = None;
+            }
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+            .show(ui, |ui| {
+                self.draw_all(ui, &ctx);
+            });
+
+        // animations (orange block breathing / flowing waveform) need a steady frame rate
+        ctx.request_repaint_after(Duration::from_millis(16));
+
+        self.frames += 1;
+        if let Some(path) = self.settings.ui_dump.clone() {
+            if self.frames % 60 == 0 {
+                self.write_ui_dump(&path);
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(stop) = self.wav_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.stream = None;
+        self.log_app("exit");
+        let (lock, cv) = &*self.slot;
+        if let Ok(mut s) = lock.lock() {
+            s.stop_gen = self.worker_gen;
+            s.partial = None;
+            cv.notify_all();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// helpers & icon painters
+// ---------------------------------------------------------------------------
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+fn stroke_round(p: &egui::Painter, pts: &[Pos2], width: f32, color: Color32) {
+    // SF Symbols-style stroke: constant width with rounded caps/joins
+    p.add(egui::Shape::line(pts.to_vec(), Stroke::new(width, color)));
+    for pt in pts {
+        p.circle_filled(*pt, width * 0.5, color);
+    }
+}
+
+// All pill glyphs share one 24x24 design box centred on the button, ~18-22px optical size
+// and a 2px outline weight, so the four buttons read as one set.
+
+fn draw_gear(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
+    // SF Symbols "gearshape": 8 rounded teeth around a thick ring with a hollow hub
+    for i in 0..8 {
+        let ang = std::f32::consts::TAU * i as f32 / 8.0;
+        let d = Vec2::new(ang.cos(), ang.sin()) * s;
+        stroke_round(p, &[c + d * 5.9, c + d * 8.3], 2.4, color);
+    }
+    p.circle_stroke(c, 5.2 * s, Stroke::new(3.0, color));
+}
+
+fn draw_chat(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
+    // SF Symbols "ellipsis.bubble": outline bubble, integrated tail, three dots
+    let cy = c + Vec2::new(0.0, -1.6) * s;
+    let bubble = Rect::from_center_size(cy, Vec2::new(16.4, 11.6) * s);
+    p.rect_stroke(bubble, 5.4 * s, Stroke::new(2.0, color), egui::StrokeKind::Middle);
+    let x0 = bubble.left() + 4.0 * s;
+    let y0 = bubble.bottom() - 0.2;
+    stroke_round(
+        p,
+        &[
+            Pos2::new(x0 + 1.4 * s, y0),
+            Pos2::new(x0 - 1.6 * s, y0 + 3.8 * s),
+            Pos2::new(x0 + 4.4 * s, y0 + 1.7 * s),
+        ],
+        2.0,
+        color,
+    );
+    for dx in [-4.0f32, 0.0, 4.0] {
+        p.circle_filled(c + Vec2::new(dx * s, -1.6 * s), 1.15 * s, color);
+    }
+}
+
+fn draw_mic(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
+    // SF Symbols "mic": capsule ring, cradle arc, stem and base
+    let cap = Rect::from_center_size(c + Vec2::new(0.0, -3.6) * s, Vec2::new(8.0, 12.4) * s);
+    p.rect_stroke(cap, 4.0 * s, Stroke::new(2.0, color), egui::StrokeKind::Middle);
+    let arc: Vec<Pos2> = (0..=18)
+        .map(|i| {
+            let a = std::f32::consts::PI * (i as f32 / 18.0);
+            Pos2::new(c.x + 7.0 * s * a.cos(), c.y + (0.6 + 7.0 * a.sin()) * s)
+        })
+        .collect();
+    stroke_round(p, &arc, 2.0, color);
+    stroke_round(p, &[c + Vec2::new(0.0, 7.6) * s, c + Vec2::new(0.0, 10.0) * s], 2.0, color);
+    stroke_round(p, &[c + Vec2::new(-4.8, 10.0) * s, c + Vec2::new(4.8, 10.0) * s], 2.0, color);
+}
+
+fn draw_xmark(p: &egui::Painter, c: Pos2, s: f32, color: Color32) {
+    // SF Symbols "xmark": two round-capped diagonals, used for end call
+    let d = 6.2 * s;
+    stroke_round(p, &[c + Vec2::new(-d, -d), c + Vec2::new(d, d)], 3.2, color);
+    stroke_round(p, &[c + Vec2::new(d, -d), c + Vec2::new(-d, d)], 3.2, color);
+}
+
+fn draw_handset(p: &egui::Painter, c: Pos2, s: f32, color: Color32, up: bool) {
+    // SF Symbols "phone.fill": curved receiver with flared cups at both ends.
+    // Drawn cup-down by default; `up` mirrors it vertically for the start-call state.
+    let r = 8.0f32;
+    let m = |pt: Pos2| if up { Pos2::new(pt.x, 2.0 * c.y - pt.y) } else { pt };
+    let base = Pos2::new(c.x, c.y + 2.6 * s);
+    let arc: Vec<Pos2> = (0..=24)
+        .map(|i| {
+            let a = (204.0 + 132.0 * (i as f32 / 24.0)).to_radians();
+            m(Pos2::new(base.x + r * s * a.cos(), base.y + r * s * a.sin()))
+        })
+        .collect();
+    stroke_round(p, &arc, 4.6, color);
+    let flip = |d: Vec2| if up { Vec2::new(d.x, -d.y) } else { d };
+    let p0 = arc[0];
+    let p1 = *arc.last().unwrap();
+    stroke_round(p, &[p0, p0 + flip(Vec2::new(-0.40, 0.92)) * (2.2 * s)], 5.8, color);
+    stroke_round(p, &[p1, p1 + flip(Vec2::new(0.40, 0.92)) * (2.2 * s)], 5.8, color);
+}
+
+/// Smoothly animates hover / active / press factors (0..1) for a pill control, ~150ms ease-out.
+fn btn_state(ctx: &egui::Context, salt: &str, hovered: bool, active: bool, pressed: bool) -> (f32, f32, f32) {
+    let id = egui::Id::unique(("btn_state", salt));
+    let target = [if hovered { 1.0f32 } else { 0.0 }, if active { 1.0f32 } else { 0.0 }, if pressed { 1.0f32 } else { 0.0 }];
+    let dt = ctx.input(|i| i.stable_dt).min(0.05);
+    let k = 1.0 - (-dt / 0.045).exp();
+    let mut cur = ctx.data(|d| d.get_temp::<[f32; 3]>(id)).unwrap_or(target);
+    let mut animating = false;
+    for i in 0..3 {
+        if (target[i] - cur[i]).abs() > 0.001 {
+            cur[i] += (target[i] - cur[i]) * k;
+            animating = true;
+        } else {
+            cur[i] = target[i];
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(id, cur));
+    if animating {
+        ctx.request_repaint();
+    }
+    (cur[0], cur[1], cur[2])
+}
+
+/// Shared drawing for the three neutral circular buttons (gear / chat / mic).
+fn draw_round_button(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    salt: &str,
+    c: Pos2,
+    hovered: bool,
+    active: bool,
+    pressed: bool,
+    draw_icon: impl FnOnce(&egui::Painter, Pos2, f32, Color32),
+) {
+    let (h, a, p) = btn_state(ctx, salt, hovered, active, pressed);
+    let bg = mix(mix(BTN_BG, BTN_BG_HOVER, h), BTN_BG_ACTIVE, a).gamma_multiply(1.0 - 0.08 * p);
+    let ic = mix(mix(BTN_ICON, Color32::WHITE, h), ORANGE, a);
+    painter.circle_filled(c, BTN_R - 1.2 * p, bg);
+    draw_icon(painter, c, 1.0 - 0.05 * p, ic);
+}
+
+fn ghost_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_owned()).size(12.0).color(SF_SECONDARY))
+        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 16))
+        .corner_radius(8.0)
+        .min_size(Vec2::new(0.0, 22.0))
+}
+
+fn apple_button(text: &str, destructive: bool) -> egui::Button<'static> {
+    let color = if destructive { SF_RED } else { SF_LABEL };
+    egui::Button::new(RichText::new(text.to_owned()).size(12.5).color(color))
+        .fill(SF_CELL)
+        .corner_radius(7.0)
+        .min_size(Vec2::new(0.0, 24.0))
+}
+
+/// macOS-style grouped settings section header.
+fn settings_header(ui: &mut egui::Ui, title: &str, first: bool) {
+    if !first {
+        ui.add_space(6.0);
+    }
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 16.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.add_space(2.0);
+            ui.label(RichText::new(title).size(11.5).color(SF_SECONDARY));
+        },
+    );
+    ui.add_space(2.0);
+}
+
+/// macOS-style grouped rounded card (#1C1C1E, radius 12).
+fn settings_group<R>(ui: &mut egui::Ui, height: f32, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    ui.painter().rect_filled(rect, 12.0, SF_GROUP);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)),
+    );
+    child.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+    add_contents(&mut child)
+}
+
+/// One table row inside a group: full-width allocation, 14px horizontal inset.
+fn settings_row<R>(ui: &mut egui::Ui, height: f32, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top()),
+        Pos2::new(rect.right() - 14.0, rect.bottom()),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)),
+    );
+    add_contents(&mut child)
+}
+
+fn settings_separator(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
+    let r = Rect::from_min_max(Pos2::new(rect.left() + 14.0, rect.top()), rect.max);
+    ui.painter().rect_filled(r, 0.0, Color32::from_white_alpha(18));
+}
+
+fn toggle_row(ui: &mut egui::Ui, label: &str, value: &mut bool, id: &str) {
+    settings_row(ui, 36.0, |ui| {
+        ui.label(RichText::new(label).size(13.0).color(SF_LABEL));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let _ = apple_toggle(ui, id, value);
+        });
+    });
+}
+
+fn hotkey_field_id(kind: HotkeyKind) -> egui::Id {
+    egui::Id::unique((
+        "hotkey_field",
+        match kind {
+            HotkeyKind::Toggle => "toggle",
+            HotkeyKind::Commit => "commit",
+        },
+    ))
+}
+
+/// Clickable shortcut field: shows the registered combo; while focused it records the next key press.
+fn hotkey_field(
+    ui: &mut egui::Ui,
+    kind: HotkeyKind,
+    capturing: bool,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let id = hotkey_field_id(kind);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(188.0, 26.0), Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click());
+    let active = capturing && ui.memory(|m| m.has_focus(id));
+    let bg = if active {
+        Color32::from_rgb(58, 45, 22)
+    } else if resp.hovered() {
+        SF_CELL_HOVER
+    } else {
+        SF_CELL
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7.0, bg);
+    if active {
+        painter.rect_stroke(rect, 7.0, Stroke::new(1.5, ORANGE), egui::StrokeKind::Inside);
+    }
+    let text = if active {
+        "请按下新快捷键…"
+    } else if !enabled {
+        "已关闭"
+    } else {
+        label
+    };
+    let color = if active {
+        ORANGE
+    } else if enabled {
+        SF_LABEL
+    } else {
+        SF_TERTIARY
+    };
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text.to_string(),
+        FontId::proportional(12.5),
+        color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn hotkey_status(capturing: bool, hint: &Option<String>, enabled: bool, ok: bool, detail: &str) -> (String, Color32) {
+    if capturing {
+        return (
+            hint.clone().unwrap_or_else(|| "按组合键，Esc 取消".to_string()),
+            AMBER,
+        );
+    }
+    if !enabled {
+        ("已关闭".to_string(), SF_TERTIARY)
+    } else if ok {
+        ("已注册".to_string(), SF_SWITCH_ON)
+    } else if detail.is_empty() {
+        ("检测中…".to_string(), SF_SECONDARY)
+    } else {
+        ("注册失败（被占用）".to_string(), AMBER)
+    }
+}
+
+/// Apple HIG switch: 40×24 track, white knob, green when on, animated ~200ms.
+fn apple_toggle(ui: &mut egui::Ui, id_salt: &str, on: &mut bool) -> egui::Response {
+    let size = Vec2::new(40.0, 24.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let id = egui::Id::unique(("apple_toggle", id_salt));
+    let target = if *on { 1.0f32 } else { 0.0f32 };
+    let dt = ui.input(|i| i.stable_dt).min(0.05);
+    let mut t = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(target);
+    if (target - t).abs() > 0.0005 {
+        // exponential ease-out toward target (covers 200ms macOS default duration)
+        let k = 1.0 - (-dt / 0.055).exp();
+        t += (target - t) * k;
+        ui.ctx().request_repaint();
+    } else {
+        t = target;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, t));
+
+    let hovered = response.hovered();
+    let off = if hovered { Color32::from_rgb(72, 72, 76) } else { SF_SWITCH_OFF };
+    let on_c = if hovered { Color32::from_rgb(74, 217, 112) } else { SF_SWITCH_ON };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 12.0, mix(off, on_c, t));
+    let knob_r = 10.0;
+    let x = rect.left() + 2.0 + knob_r + (rect.width() - 4.0 - knob_r * 2.0) * t;
+    let c = Pos2::new(x, rect.center().y);
+    painter.circle_filled(c + Vec2::new(0.0, 0.8), knob_r, Color32::from_black_alpha(46));
+    painter.circle_filled(c, knob_r, Color32::WHITE);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn fmt_mmss(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+fn short_path(path: &std::path::Path) -> String {
+    let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    let n = parts.len();
+    if n >= 2 {
+        format!("…/{}/{}", parts[n - 2], parts[n - 1])
+    } else {
+        path.display().to_string()
+    }
+}
+
+fn short_device(device: &str) -> String {
+    let lower = device.to_ascii_lowercase();
+    if lower.contains("cuda") {
+        "CUDA".to_string()
+    } else if lower.contains("cpu") {
+        "CPU".to_string()
+    } else if lower.contains("mps") {
+        "MPS".to_string()
+    } else {
+        device.to_string()
+    }
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = WINDOW_BG;
+    visuals.window_fill = Color32::from_rgb(35, 38, 48);
+    visuals.extreme_bg_color = PANEL_BG;
+    visuals.faint_bg_color = SF_GROUP;
+    visuals.override_text_color = Some(SF_LABEL);
+    visuals.hyperlink_color = ORANGE;
+    visuals.window_corner_radius = 12.into();
+    visuals.menu_corner_radius = 10.into();
+    visuals.window_stroke = Stroke::new(1.0, Color32::from_white_alpha(24));
+    visuals.widgets.noninteractive.bg_fill = PANEL_BG;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, SF_SECONDARY);
+    visuals.widgets.inactive.bg_fill = SF_CELL;
+    visuals.widgets.inactive.weak_bg_fill = SF_CELL;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, SF_LABEL);
+    visuals.widgets.inactive.corner_radius = 7.into();
+    visuals.widgets.hovered.bg_fill = SF_CELL_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = SF_CELL_HOVER;
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, SF_LABEL);
+    visuals.widgets.hovered.corner_radius = 7.into();
+    visuals.widgets.active.bg_fill = Color32::from_rgb(68, 74, 92);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(68, 74, 92);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, SF_LABEL);
+    visuals.widgets.active.corner_radius = 7.into();
+    visuals.selection.bg_fill = ORANGE.gamma_multiply(0.35);
+    visuals.selection.stroke = Stroke::new(1.0, ORANGE);
+    ctx.set_visuals(visuals);
+
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.spacing.button_padding = Vec2::new(10.0, 5.0);
+        style.text_styles.insert(egui::TextStyle::Heading, FontId::proportional(20.0));
+        style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(13.5));
+        style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.0));
+        style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.5));
+    });
+}
+
+/// Apple-style font stack: system UI Latin face (SF Pro on macOS, Segoe UI on Windows,
+/// Inter/DejaVu on Linux) with a CJK fallback for Chinese labels.
+fn install_system_fonts(ctx: &egui::Context) {
+    const LATIN: &[&str] = &[
+        "C:/Windows/Fonts/SegUIVar.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    const CJK: &[&str] = &[
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/Deng.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    ];
+    let mut fonts = egui::FontDefinitions::default();
+    for (key, list, mono) in [("sf-ui-latin", LATIN, false), ("sf-ui-cjk", CJK, true)] {
+        for path in list {
+            let Ok(bytes) = std::fs::read(path) else { continue };
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = 0;
+            fonts.font_data.insert(key.to_owned(), Arc::new(data));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push(key.to_owned());
+            if mono {
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Monospace)
+                    .or_default()
+                    .push(key.to_owned());
+            }
+            break;
+        }
+    }
+    // Prefer the Latin UI face first, then CJK, then egui's emoji fallbacks.
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        let mut ordered: Vec<String> = Vec::with_capacity(fam.len());
+        for key in ["sf-ui-latin", "sf-ui-cjk"] {
+            if fam.iter().any(|n| n == key) {
+                ordered.push(key.to_owned());
+            }
+        }
+        for name in fam.drain(..) {
+            if !ordered.iter().any(|n| n == &name) {
+                ordered.push(name);
+            }
+        }
+        *fam = ordered;
+    }
+    ctx.set_fonts(fonts);
+}
