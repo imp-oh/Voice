@@ -23,7 +23,7 @@ const PILL_W: f32 = 540.0;
 const PILL_H: f32 = 84.0;
 const CARD_RADIUS: f32 = 42.0;
 const CARD_TOP_GAP: f32 = 10.0;
-const HISTORY_LIST_H: f32 = 246.0;
+const HISTORY_LIST_H: f32 = 236.0;
 const HISTORY_FOOTER_H: f32 = 22.0;
 const HISTORY_TOTAL_H: f32 = 376.0; // 84 pill + 10 gap + 246 list + 4 + 22 footer + 10 bottom
 const SETTINGS_BODY_H: f32 = 456.0;
@@ -63,6 +63,7 @@ pub struct AppSettings {
     pub ui_dump: Option<PathBuf>,
     pub app_log: Option<PathBuf>,
     pub config_file: Option<PathBuf>,
+    pub no_inject: bool,
     pub worker: WorkerConfig,
 }
 
@@ -347,6 +348,8 @@ impl VoiceApp {
                 ));
                 if already_committed {
                     self.log_app(&format!("final utt={utt} already committed via hotkey; skip inject"));
+                } else if self.settings.no_inject {
+                    self.log_app("inject skipped: --no-inject (demo/screenshot mode)");
                 } else if self.dictation_enabled {
                     let outcome = win::inject_text(&text, self.append_space, self.auto_enter);
                     match &outcome {
@@ -473,6 +476,10 @@ impl VoiceApp {
         }
         if !self.dictation_enabled {
             self.log_app("commit skipped: dictation disabled");
+            return;
+        }
+        if self.settings.no_inject {
+            self.log_app("commit skipped: --no-inject");
             return;
         }
         let utt = self.interim_utt.or(self.active_utt);
@@ -1326,7 +1333,8 @@ impl VoiceApp {
         }
         if let Some(h) = self.hwnd {
             if (self.region_h - want_h).abs() > 0.5 {
-                win::set_pill_region(h, PILL_W as i32, want_h as i32, CARD_RADIUS as i32);
+                let bottom_r = if self.panel.is_some() { 34 } else { CARD_RADIUS as i32 };
+                win::set_pill_region(h, PILL_W as i32, want_h as i32, CARD_RADIUS as i32, bottom_r);
                 self.region_h = want_h;
                 self.log_app(&format!("window region updated h={want_h}"));
             }

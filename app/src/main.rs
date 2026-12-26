@@ -33,6 +33,7 @@ struct Cli {
     wav: Option<PathBuf>,
     ui_dump: Option<PathBuf>,
     app_log: Option<PathBuf>,
+    no_inject: bool,
 }
 
 fn parse_cli(args: Vec<String>) -> Cli {
@@ -66,6 +67,7 @@ fn parse_cli(args: Vec<String>) -> Cli {
             "--wav" => cli.wav = take_value(&args, &mut i).map(PathBuf::from),
             "--ui-dump" => cli.ui_dump = take_value(&args, &mut i).map(PathBuf::from),
             "--app-log" => cli.app_log = take_value(&args, &mut i).map(PathBuf::from),
+            "--no-inject" => cli.no_inject = true,
             other => eprintln!("[voice-studio] 忽略未知参数：{other}"),
         }
         i += 1;
@@ -324,6 +326,7 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         ui_dump: cli.ui_dump,
         app_log,
         config_file: Some(config_file),
+        no_inject: cli.no_inject,
         worker: WorkerConfig {
             python,
             script: root.join("asr").join("asr_worker.py"),

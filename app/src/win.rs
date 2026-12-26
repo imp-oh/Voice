@@ -165,7 +165,9 @@ pub fn text_to_scan_events(text: &str) -> Vec<(u16, u32)> {
 mod imp {
     use super::*;
     use windows_sys::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CombineRgn, CreateEllipticRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
+    };
     use windows_sys::Win32::System::Threading::{
         AttachThreadInput, CreateEventW, GetCurrentProcessId, GetCurrentThreadId, ResetEvent, INFINITE,
     };
@@ -241,15 +243,36 @@ mod imp {
     /// Clip the window to one rounded card (the pill, or pill + expanded body) using a Win32
     /// window region, so Windows itself shows nothing outside the shape — no rectangular
     /// backdrop, and clicks outside the shape pass through to windows underneath.
-    pub fn set_pill_region(hwnd: isize, w: i32, h: i32, radius: i32) {
+    /// Clip the window to its card shape: rounded corners with a distinct top radius (42) and
+    /// bottom radius (34 when a panel is open), so the window region matches the painted card
+    /// exactly and no transparent crescent shows the desktop behind bright windows.
+    pub fn set_pill_region(hwnd: isize, w: i32, h: i32, r_top: i32, r_bottom: i32) {
         unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, w, h, radius * 2, radius * 2);
-            if rgn.is_null() {
+            let rt = r_top.clamp(0, (w / 2).min(h / 2));
+            let rb = r_bottom.clamp(0, (w / 2).min(h / 2));
+            let acc = CreateRectRgn(0, 0, 0, 0);
+            if acc.is_null() {
                 return;
             }
+            let add = |part: *mut std::ffi::c_void| {
+                if !part.is_null() {
+                    let _ = CombineRgn(acc, acc, part, RGN_OR);
+                    let _ = DeleteObject(part);
+                }
+            };
+            // horizontal band between the top and bottom arcs
+            add(CreateRectRgn(0, rt, w, h - rb));
+            // vertical strips for the top and bottom straight edges
+            add(CreateRectRgn(rt, 0, w - rt, rt));
+            add(CreateRectRgn(rb, h - rb, w - rb, h));
+            // corner discs
+            add(CreateEllipticRgn(0, 0, rt * 2, rt * 2));
+            add(CreateEllipticRgn(w - rt * 2, 0, w, rt * 2));
+            add(CreateEllipticRgn(0, h - rb * 2, rb * 2, h));
+            add(CreateEllipticRgn(w - rb * 2, h - rb * 2, w, h));
             // On success the system owns the region; on failure we free it ourselves.
-            if SetWindowRgn(hwnd as HWND, rgn, 1) == 0 {
-                DeleteObject(rgn);
+            if SetWindowRgn(hwnd as HWND, acc, 1) == 0 {
+                let _ = DeleteObject(acc);
             }
         }
     }
@@ -498,7 +521,7 @@ mod imp {
         false
     }
 
-    pub fn set_pill_region(_hwnd: isize, _w: i32, _h: i32, _radius: i32) {}
+    pub fn set_pill_region(_hwnd: isize, _w: i32, _h: i32, _r_top: i32, _r_bottom: i32) {}
 
     pub fn make_no_activate(_title: &str) -> Result<isize, String> {
         Err("仅 Windows 支持无焦点置顶胶囊条样式".into())

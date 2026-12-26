@@ -1,12 +1,19 @@
 # Voice Studio · 实时语音听写胶囊
 
-<p align="center"><img src="docs/icon.png" alt="Voice Studio icon" width="128"></p>
+<p align="center"><img src="docs/icon.png" alt="Voice Studio icon" width="112"></p>
 
 一个用 **Rust GUI (eframe/egui)** 写的、常驻悬浮的语音听写工具：一条 540×84 的胶囊悬浮条，
 把光标放进任意输入框，点麦克风或按快捷键说话，**定稿文字会自动打到你正在输入的地方**；
 识别由本地 **Qwen3-ASR-1.7B**（NVIDIA GPU / CUDA）完成，全程离线，音频不出本机。
 
-<p align="center"><img src="docs/screenshot.png" alt="Voice Studio settings panel" width="380"></p>
+<p align="center"><img src="docs/screenshot.png" alt="Voice Studio overview" width="760"></p>
+
+<p align="center">
+  <img src="docs/screenshots/pill-idle.png" alt="待机胶囊" width="400">
+  <img src="docs/screenshots/pill-listening.png" alt="聆听中胶囊" width="400"><br>
+  <img src="docs/screenshots/messages.png" alt="消息面板" width="400">
+  <img src="docs/screenshots/settings.png" alt="设置面板" width="400">
+</p>
 
 > A tiny always-on-top call-style capsule bar for real-time local speech-to-text (dictation)
 > with Qwen3-ASR-1.7B. Rust GUI (eframe/egui + cpal) + Python sidecar over stdio JSON-lines.
@@ -57,7 +64,7 @@ python -m venv --system-site-packages .venv
 ```
 
 > crates.io 镜像：`app/.cargo/config.toml` 指向 `rsproxy.cn` 加速国内下载。
-> wav 回放演示（无麦克风）：`.\scripts\start.ps1 --wav asr/samples/asr_zh.wav`，点绿色开始键即可。
+> wav 回放演示（无麦克风、不注入任何窗口）：`.\scripts\start.ps1 --wav asr/samples/asr_zh.wav --no-inject`，点绿色开始键即可。
 
 ## 使用
 
@@ -74,6 +81,7 @@ python -m venv --system-site-packages .venv
 | --- | --- |
 | `--device <名称>` | 启动时选用的输入设备名称（默认系统默认输入设备） |
 | `--wav <文件>` | 回放模式：开始聆听后实时回放该 wav 走同一 VAD/ASR 管线 |
+| `--no-inject` | 演示/截图模式：只识别并显示历史，不向其他窗口注入文字 |
 | `--model <目录>` | 指定模型目录（优先于 `.voice-studio.json` 与默认路径） |
 | `--worker-log <文件>` | 边车 stderr 日志（默认 `logs/asr-worker.log`） |
 | `--app-log <文件>` | 应用事件日志（默认 `logs/app.log`） |
