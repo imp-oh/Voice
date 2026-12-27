@@ -82,30 +82,84 @@ fn parse_cli(args: Vec<String>) -> Cli {
     cli
 }
 
+/// Python sidecars and helper scripts baked into the exe so copying just voice-studio.exe to
+/// another folder (or another PC) still works: they are written next to the exe on startup.
+const BUNDLED_ASSETS: &[(&str, &[u8])] = &[
+    ("asr/asr_worker.py", include_bytes!("../../asr/asr_worker.py")),
+    ("asr/tts_worker.py", include_bytes!("../../asr/tts_worker.py")),
+    ("scripts/model_download.py", include_bytes!("../../scripts/model_download.py")),
+    ("scripts/bootstrap_env.ps1", include_bytes!("../../scripts/bootstrap_env.ps1")),
+    ("scripts/setup.ps1", include_bytes!("../../scripts/setup.ps1")),
+    ("scripts/setup-tts.ps1", include_bytes!("../../scripts/setup-tts.ps1")),
+    ("scripts/start.ps1", include_bytes!("../../scripts/start.ps1")),
+    ("scripts/start.bat", include_bytes!("../../scripts/start.bat")),
+    ("scripts/start.sh", include_bytes!("../../scripts/start.sh")),
+];
+
+fn ensure_bundled_assets(root: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    // In a source checkout keep the working-tree scripts untouched; only fill in missing files.
+    let dev_checkout = root.join("app").join("Cargo.toml").is_file();
+    for (rel, bytes) in BUNDLED_ASSETS {
+        let path = root.join(rel);
+        if dev_checkout && path.is_file() {
+            continue;
+        }
+        if let Ok(existing) = std::fs::read(&path) {
+            if existing == *bytes {
+                continue;
+            }
+        }
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                warnings.push(format!("创建目录失败 {}：{e}", parent.display()));
+                continue;
+            }
+        }
+        if let Err(e) = std::fs::write(&path, bytes) {
+            warnings.push(format!("释放内置脚本失败 {}：{e}", path.display()));
+        }
+    }
+    warnings
+}
+
 fn find_project_root() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(env_root) = std::env::var("VOICE_STUDIO_ROOT") {
-        if !env_root.is_empty() {
-            candidates.push(PathBuf::from(env_root));
+        if !env_root.trim().is_empty() {
+            return Some(PathBuf::from(env_root));
         }
     }
-    // exe location wins over cwd so a packaged app always uses <exe dir>/models as sibling
-    if let Ok(exe) = std::env::current_exe() {
-        for a in exe.ancestors() {
-            candidates.push(a.to_path_buf());
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_ref().and_then(|e| e.parent().map(Path::to_path_buf));
+    // `cargo run` binaries live under <crate>/target/{debug,release}; those keep resolving the
+    // repo root. A packaged / copied exe always uses its own folder, regardless of the cwd.
+    let cargo_build = exe_dir.as_ref().is_some_and(|dir| {
+        matches!(dir.file_name().and_then(|n| n.to_str()), Some("debug") | Some("release"))
+            && dir
+                .parent()
+                .is_some_and(|target| target.file_name().and_then(|n| n.to_str()) == Some("target")
+                    && target.parent().is_some_and(|krate| krate.join("Cargo.toml").is_file()))
+    });
+    if !cargo_build {
+        if let Some(dir) = exe_dir {
+            return Some(dir);
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for a in cwd.ancestors() {
-            candidates.push(a.to_path_buf());
+    let cwd = std::env::current_dir().ok();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // dev build: exe location wins over cwd so it uses the repo root as sibling of models/
+    if let Some(exe) = exe.as_ref() {
+        candidates.extend(exe.ancestors().map(Path::to_path_buf));
+    }
+    if let Some(cwd) = &cwd {
+        candidates.extend(cwd.ancestors().map(Path::to_path_buf));
+    }
+    for c in &candidates {
+        if c.join("asr").join("asr_worker.py").is_file() || c.join("scripts").join("model_download.py").is_file() {
+            return Some(c.clone());
         }
     }
-    for c in candidates {
-        if c.join("asr").join("asr_worker.py").is_file() {
-            return Some(c);
-        }
-    }
-    None
+    exe_dir.or(cwd)
 }
 
 fn resolve_python(root: &Path) -> PathBuf {
@@ -338,7 +392,7 @@ fn run_probe_mic(
 /// Window icon (256x256 RGBA, rasterised from `icon.svg` at build time).
 const ICON_RGBA: &[u8] = include_bytes!("../icon_256.rgba");
 
-fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
+fn run_gui(cli: Cli, root: PathBuf, startup_warnings: Vec<String>) -> eframe::Result {
     // Model directory precedence: --model, then the folder saved from the settings panel,
     // then the bundled default <project>/models/Qwen3-ASR-1.7B.
     let config_file = root.join(".voice-studio.json");
@@ -447,6 +501,7 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         bootstrap_script: root.join("scripts").join("bootstrap_env.ps1"),
         bootstrap_log: Some(root.join("logs").join("env-install.log")),
         runtime_python: resolve_runtime_python(&root),
+        startup_warnings,
         worker: WorkerConfig {
             python,
             script: root.join("asr").join("asr_worker.py"),
@@ -511,7 +566,8 @@ fn main() {
         }
     }
     let root = find_project_root().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    if let Err(e) = run_gui(cli, root) {
+    let asset_warnings = ensure_bundled_assets(&root);
+    if let Err(e) = run_gui(cli, root, asset_warnings) {
         eprintln!("启动 GUI 失败：{e}");
         std::process::exit(1);
     }

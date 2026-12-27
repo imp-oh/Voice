@@ -57,7 +57,7 @@ dist/VoiceStudio/
   README.md / LICENSE
 ```
 
-**复制到另一台电脑（无需安装 Python）**：把整个 `VoiceStudio` 文件夹（或 `VoiceStudio-win64.zip` 解压后的文件夹）复制过去，双击 `Start.bat` 即可；所有脚本和下载路径都以 exe / 脚本所在目录解析，不依赖当前工作目录（不要只复制单个 exe，`asr/` 与 `scripts/` 需一并复制）。
+**复制到另一台电脑（无需安装 Python）**：把整个 `VoiceStudio` 文件夹（或 `VoiceStudio-win64.zip` 解压后的文件夹）复制过去，双击 `Start.bat` 即可；**只复制单个 `voice-studio.exe` 到任意目录（例如 `D:\AI\x\`）也可以**——首次启动会自动把内置的 `asr/asr_worker.py`、`asr/tts_worker.py`、`scripts/model_download.py`、`scripts/bootstrap_env.ps1`、`setup*.ps1` 与启动脚本释放到 exe 同级目录，并把该目录作为根目录（与当前工作目录无关）。所有脚本和下载路径都以 exe / 脚本所在目录解析，不依赖 `./` 或当前工作目录，也不要求目标电脑预装 Python。
 
 1. 打开齿轮 →「模型」→「运行环境」若显示「未安装（需 Python）」，点「**一键安装**」：自动把便携 Python 下载到 `runtime/python/` 并装好模型下载依赖（不用先装 Python）。
 2. 点对应模型右侧「下载」，完成后点「使用」即可。模型下载到 exe 同级 `models/` 目录，无需手动放路径。

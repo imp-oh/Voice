@@ -202,6 +202,7 @@ pub struct AppSettings {
     pub bootstrap_script: PathBuf,
     pub bootstrap_log: Option<PathBuf>,
     pub runtime_python: PathBuf,
+    pub startup_warnings: Vec<String>,
     pub worker: WorkerConfig,
 }
 
@@ -367,10 +368,11 @@ pub struct VoiceApp {
 }
 
 impl VoiceApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: AppSettings) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut settings: AppSettings) -> Self {
         setup_style(&cc.egui_ctx);
         install_system_fonts(&cc.egui_ctx);
         let mascot_tex = load_mascot_textures(&cc.egui_ctx);
+        let startup_warnings = std::mem::take(&mut settings.startup_warnings);
 
         let (ui_tx, ui_rx) = mpsc::channel();
         let (audio_tx, audio_rx) = mpsc::channel();
@@ -414,7 +416,7 @@ impl VoiceApp {
         };
         audio::spawn_device_watcher(ui_tx.clone());
 
-        Self {
+        let mut app = Self {
             ui_rx,
             ui_tx,
             audio_tx,
@@ -522,7 +524,14 @@ impl VoiceApp {
             app_log,
             started: Instant::now(),
             injected_count: 0,
+        };
+        for w in &startup_warnings {
+            app.log_app(&format!("bundled asset warning: {w}"));
         }
+        if let Some(first) = startup_warnings.first() {
+            app.set_banner(format!("内置脚本释放失败：{first}"));
+        }
+        app
     }
 
     fn log_app(&mut self, msg: &str) {
