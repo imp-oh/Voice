@@ -37,7 +37,7 @@
   - 朗读条的语速改为单行紧凑下拉，不再占满一整行：与「暂停朗读 / 继续朗读 / 从头重读 / 关闭」同一行、位于按钮左侧；选中后立即改变当前播放倍率（不重播），暂停中也可以先改倍率再继续。
   - 参考音频支持 **wav / flac / ogg / mp3**（soundfile 0.14 + libsndfile 1.2.2 已内置 MP3 解码；mp3 无需 ffmpeg）。
   - **快捷键**：开始/停止、预交上屏、朗读选中文字三个热键的开关与按键录制字段。
-  - **模型**：应用内模型管理器。**下载源**可在 **ModelScope / HuggingFace** 间切换（HuggingFace 直连不可达时自动改用 `hf-mirror.com`）；一键下载 ASR 模型（Qwen3-ASR-1.7B · 4.4 GB / Qwen3-ASR-0.6B · 1.9 GB，下载完成后点「使用」即可切换识别模型并自动重启边车）；一键下载 TTS 模型（CosyVoice2-0.5B 或 Kokoro-82M，含中文发音人）；「自定义地址」支持粘贴 ModelScope/HuggingFace 模型页链接、`owner/name` 仓库名，或直接填 zip / 单文件直链；所有模型统一落到项目 `models/` 目录，界面显示实时大小/阶段/耗时与错误信息，日志在 `logs/download.log`。
+  - **模型**：应用内模型管理器。**下载源**可在 **ModelScope / HuggingFace** 间切换（HuggingFace 直连不可达时自动改用 `hf-mirror.com`）；**运行环境**行会检测模型下载器使用的 Python，未找到时显示「未安装（需 Python）」——点「**一键安装**」自动下载官方便携 Python 3.12.8 到 exe 同级 `runtime/python/` 并安装 `requests` / `huggingface_hub` / `modelscope`（**无需电脑预装 Python、无需管理员权限**，约 15–60 秒）；点「**安装听写**」会在同一便携 Python 中继续安装本地听写依赖 `qwen-asr`（检测到 NVIDIA 显卡时自动安装 CUDA 11.8 版 PyTorch 2.7.0，约 2–3 GB，需几分钟），日志在 `logs/env-install.log`。安装就绪后即可一键下载 ASR 模型（Qwen3-ASR-1.7B · 4.4 GB / Qwen3-ASR-0.6B · 1.9 GB，下载完成后点「使用」即可切换识别模型并自动重启边车）；一键下载 TTS 模型（CosyVoice2-0.5B 或 Kokoro-82M，含中文发音人）；「自定义地址」支持粘贴 ModelScope/HuggingFace 模型页链接、`owner/name` 仓库名，或直接填 zip / 单文件直链；所有模型统一落到 exe 同级 `models/` 目录，界面显示实时大小/阶段/耗时与错误信息，日志在 `logs/download.log`。
   - 底部状态与「退出应用」。
 - **v1.0 胶囊与图标**：`icon.svg` 渲染的多尺寸 `icon.ico` 已嵌入 exe，窗口图标同步显示。
 - **离线 & 本地**：模型权重在本地（默认 `models/Qwen3-ASR-1.7B`），不上传任何音频。
@@ -52,29 +52,36 @@ dist/VoiceStudio/
   Start.bat             ← 双击启动
   icon.ico / icon.png
   asr/asr_worker.py     ← Python 边车
+  asr/tts_worker.py     ← 朗读边车
+  scripts/              ← 模型下载器、便携环境安装脚本、启动脚本
   README.md / LICENSE
 ```
 
-- 把模型放到 `dist/VoiceStudio/models/Qwen3-ASR-1.7B`，或在应用设置「模型 → 选择…」里指定任意包含 `config.json` 的 Qwen3-ASR 权重目录即可。
-- 边车需要带 `torch`（CUDA）和 `qwen-asr` 的 Python 3.10–3.12：默认依次使用项目根 `.venv`、`VOICE_STUDIO_PYTHON` 环境变量、PATH 里的 `python`。
-- 压缩包：`dist/VoiceStudio-win64.zip`（不含 4.4 GB 模型与 Python 虚拟环境）。
+**复制到另一台电脑（无需安装 Python）**：把整个 `VoiceStudio` 文件夹（或 `VoiceStudio-win64.zip` 解压后的文件夹）复制过去，双击 `Start.bat` 即可；所有脚本和下载路径都以 exe / 脚本所在目录解析，不依赖当前工作目录（不要只复制单个 exe，`asr/` 与 `scripts/` 需一并复制）。
+
+1. 打开齿轮 →「模型」→「运行环境」若显示「未安装（需 Python）」，点「**一键安装**」：自动把便携 Python 下载到 `runtime/python/` 并装好模型下载依赖（不用先装 Python）。
+2. 点对应模型右侧「下载」，完成后点「使用」即可。模型下载到 exe 同级 `models/` 目录，无需手动放路径。
+3. 想在本机直接听写，再点「**安装听写**」（或在 VoiceStudio 目录运行 `scripts\setup.ps1`，脚本同样会自动获取便携 Python）；想用语音播报再运行 `scripts\setup-tts.ps1`（朗读环境需要 Git 与 NVIDIA 显卡）。
+
+- 边车 Python 查找顺序：`VOICE_STUDIO_PYTHON` / `VOICE_STUDIO_TTS_PYTHON` 环境变量 → 项目根 `.venv`（朗读为 `.venv-tts`）→ 便携运行时 `runtime/python/python.exe` → PATH 里的 `python`。
+- 便携环境由 `scripts/bootstrap_env.ps1` 安装：默认 `-Component download`（仅下载依赖），`-Component asr`（加装 `qwen-asr` + CUDA PyTorch），`-Component all`；从 NuGet 官方源下载 Python 3.12.8（含 pip/venv），失败自动尝试备用源，pip 安装失败自动切换 PyPI 镜像。
+- 压缩包：`dist/VoiceStudio-win64.zip`（不含模型与 Python 运行时；首次使用时由应用内按钮安装便携运行时，或直接复制开发机的 `.venv`/`runtime` 目录）。
 
 ### 源码运行
 
 ```powershell
-# 1) 下载模型（ModelScope）
-modelscope download --model Qwen/Qwen3-ASR-1.7B --local_dir models/Qwen3-ASR-1.7B
+# 1) 模型下载与 Python 边车环境二选一：
+#    A. 启动应用后在 设置 →「模型」点「一键安装」/「安装听写」，再用界面按钮下载模型（无需预装 Python）
+#    B. 命令行一次装好（脚本自动用系统/便携 Python；模型也可之后在应用内下载）
+scripts\setup.ps1 -WithReadAloud
 
-# 2) Python 边车环境（复用系统 PyTorch）
-python -m venv --system-site-packages .venv
-.venv\Scripts\python.exe -m pip install -U qwen-asr
-
-# 3) 启动（编译并运行）
-.\scripts\start.ps1            # 或 .\scripts\start.ps1 -Release；或 cd app; cargo run --release
+# 2) 启动（编译并运行；脚本会解析绝对路径）
+scripts\start.ps1            # 或 scripts\start.ps1 -Release；或 cd app; cargo run --release
 ```
 
+> 脚本内部路径全部基于 `$PSScriptRoot` / exe 所在目录解析，可从任意工作目录调用；`Start.bat` 使用 `%~dp0`。
 > crates.io 镜像：`app/.cargo/config.toml` 指向 `rsproxy.cn` 加速国内下载。
-> wav 回放演示（无麦克风、不注入任何窗口）：`.\scripts\start.ps1 --wav asr/samples/asr_zh.wav --no-inject`，点绿色开始键即可。
+> wav 回放演示（无麦克风、不注入任何窗口）：`scripts\start.ps1 --wav asr/samples/asr_zh.wav --no-inject`，点绿色开始键即可。
 
 ## 使用
 
@@ -90,21 +97,31 @@ python -m venv --system-site-packages .venv
 
 ## 一键安装与语音播报环境
 
-**整套工具一次安装**（Python 边车环境 + 模型下载）：
+**整套工具一次安装**（Python 边车环境 + 模型下载；在 VoiceStudio 目录打开 PowerShell 后执行，脚本内部全部使用绝对路径，无需预装 Python）：
 
 ```powershell
 # ASR 1.7B + 运行环境；加 -WithReadAloud 同时安装 CosyVoice2 + Kokoro 朗读环境与模型；-AsrModel 0.6B 可选更小识别模型
-.\scripts\setup.ps1 -WithReadAloud
+scripts\setup.ps1 -WithReadAloud
 ```
 
 也可以只准备朗读运行时（约 3.8 GB CosyVoice2 + 327 MB Kokoro，模型也可之后在应用「模型」Tab 内点按钮下载）：
 
 ```powershell
-.\scripts\setup-tts.ps1            # -SkipModel 只装依赖不下载模型
+scripts\setup-tts.ps1            # -SkipModel 只装依赖不下载模型
+```
+
+只安装便携环境/下载依赖（应用内「一键安装」按钮等价于第一条）：
+
+```powershell
+scripts\bootstrap_env.ps1                      # 便携 Python + requests/huggingface_hub/modelscope
+scripts\bootstrap_env.ps1 -Component asr       # 再加 qwen-asr 与 CUDA PyTorch（有 NVIDIA 显卡时）
+scripts\bootstrap_env.ps1 -Component all
 ```
 
 要点（脚本已处理）：
-- 专用虚拟环境 `.venv-tts`（复用系统 CUDA torch 2.7.0）；**transformers 必须固定为 4.51.3 + tokenizers 0.21.4**，否则 CosyVoice2 会出现复读/乱码（这是实测踩到的坑）。
+- **路径不再依赖 `./` 或当前工作目录**：`Start.bat` 用 `%~dp0`；PowerShell 脚本用 `$PSScriptRoot` 推导根目录；`model_download.py` 未传 `--models-dir` 时默认就是脚本上级目录的 `models/`，图形界面始终传绝对路径。
+- **无 Python 机器可一键安装**：`bootstrap_env.ps1` 从 NuGet 官方源下载便携 Python 3.12.8 到 `runtime/python/`（自带 pip、venv、标准库，不需要管理员权限或系统 Python），pip 安装失败时自动切换 PyPI 镜像；应用内「模型 → 运行环境」显示检测结果、进度与错误。
+- 专用虚拟环境 `.venv-tts`（优先复用系统 CUDA torch 2.7.0；没有系统 Python 时先用便携 Python 创建 venv 并在其中安装 torch/torchaudio cu118）；**transformers 必须固定为 4.51.3 + tokenizers 0.21.4**，否则 CosyVoice2 会出现复读/乱码（这是实测踩到的坑）。
 - 语音边车 `asr/tts_worker.py` 通过 stdio JSON 行协议接收 `tts` 请求（含 `speed`、`style`、`voice`、`ref_wav`、`ref_text`）并流式返回 24 kHz PCM；`--engine cosyvoice2|kokoro` 选择后端。Rust 侧由 `app/src/tts.rs` 管理进程（切换引擎/模型目录会热重启边车）、`app/src/playback.rs`（cpal）边收边播。
 - **Kokoro-82M-v1.1-zh**：`KModel` + `KPipeline(lang_code='z')`（misaki[zh] + espeak-ng 英文回退）；模型目录需含 `config.json`、`kokoro-v1_1-zh.pth`、`voices/*.pt`。3090 实测加载约 2.5 秒、首音约 0.1–0.2 秒、RTF ≈ 0.015；`speed` 由模型原生时长预测支持，`style` 不适用（使用发音人 `voice`）。ModelScope 仓库不含发音人文件，下载器会自动从 HF 镜像补齐 8 个中文发音人。
 - **模型下载器**：`scripts/model_download.py` 输出 JSON 进度行，支持 ModelScope `snapshot_download`、HuggingFace（`hf-mirror.com` 自动回退）、`owner/name` 仓库名、模型页 URL 以及 zip/tar/单文件直链（zip 解压带路径穿越防护）。
@@ -135,7 +152,7 @@ python -m venv --system-site-packages .venv
 | `--probe-mic [名称] [--seconds N] [--capture-out f.wav] [--log f.log]` | 采集探针（真实采集并跑重采样+VAD） |
 | `--probe-wav <in.wav> [--capture-out f.wav] [--log f.log]` | 用 wav 跑同一重采样+VAD 探针 |
 
-环境变量：`VOICE_STUDIO_ROOT`（项目根，默认从 cwd / exe 祖先目录查找含 `asr/asr_worker.py` 的目录）、`VOICE_STUDIO_PYTHON`（自定义 Python 解释器）。
+环境变量：`VOICE_STUDIO_ROOT`（项目根，默认从 exe / cwd 祖先目录查找含 `asr/asr_worker.py` 的目录；打包版即以 exe 所在目录为根）、`VOICE_STUDIO_PYTHON` / `VOICE_STUDIO_TTS_PYTHON`（自定义 Python 解释器）、`VOICE_STUDIO_PYTHON_URL`（覆盖便携 Python 下载地址）、`VOICE_STUDIO_PIP_INDEX_URL` 或 `PIP_INDEX_URL`（覆盖 pip 源）。
 模型目录优先级：`--model` > 设置里保存的 `.voice-studio.json` > `models/Qwen3-ASR-1.7B`。
 
 ## 架构
@@ -176,7 +193,7 @@ cargo run -- --probe-wav ..\asr\samples\asr_zh.wav --capture-out out.wav
 - interim 为“对当前整句反复重解码”的结果，短句或吞字时可能抖动，定稿以 final 为准。
 - 默认 `cuda:0`；纯 CPU 机器暂未在 GUI 中提供 device 切换。
 - 蓝牙免提耳麦偶尔出现瞬时 buffer underrun，仅记日志一次，不弹提示。
-- 模型与 Python 环境不随仓库分发：依赖用 `scripts/setup.ps1` 自动安装，模型在应用「模型」Tab 内一键下载（也支持 ModelScope/HuggingFace/自定义地址）。打包版以 exe 所在目录为根，模型统一下载到 exe 同级 `models/`（仓库开发时 `models/` 经由链接指向 `dist/VoiceStudio/models/`）；zip 不包含模型。
+- 模型不随仓库/压缩包分发，但 Python 环境无需用户预装：应用「模型 → 运行环境」提供「一键安装」（便携 Python + 下载依赖）与「安装听写」（再加 qwen-asr/CUDA PyTorch），`scripts/setup.ps1` 也会在无系统 Python 时自动使用便携运行时；模型在应用「模型」Tab 内一键下载（也支持 ModelScope/HuggingFace/自定义地址）。打包版以 exe 所在目录为根，一切脚本与模型均从该目录解析，模型统一下载到 exe 同级 `models/`（仓库开发时 `models/` 经由链接指向 `dist/VoiceStudio/models/`）；zip 不包含模型与运行时。
 - 部分网络无法直连 `huggingface.co`，下载器会自动回退到 `hf-mirror.com`；若两者都不可用请改用 ModelScope 源。
 - Kokoro 不支持 CosyVoice2 的自然语言风格指令与参考音频克隆（只能选发音人）；Kokoro 的英文发音依赖 espeak-ng 回退，中英混读质量不如纯中文。
 - 参考音频克隆支持 soundfile 可解码的 **wav / flac / ogg / mp3**（`soundfile 0.14 + libsndfile 1.2.2` 已实测可直接读 24 kHz MP3；m4a/aac 仍不支持，如需可先用 ffmpeg 转 wav/mp3），需 ≥16 kHz、≤30 秒；参考音频很短或没有对应文字时相似度会下降，建议 6–20 秒清晰单人语音并填写参考文字。参考音频首次使用会先提取特征（约数秒）然后缓存。

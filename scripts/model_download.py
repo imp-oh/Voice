@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Download ASR / TTS models from ModelScope or HuggingFace into <project>/models.
+"""Download ASR / TTS models from ModelScope or HuggingFace into <app>/models.
 
-Invoked by the Voice Studio GUI (and usable from the CLI). Progress is reported as
-JSON lines on stdout; library banners / tqdm output are redirected to stderr.
+Invoked by the Voice Studio GUI (always with absolute paths) and usable from the CLI.
+Without --models-dir the target defaults to the models/ folder next to the scripts/
+directory (i.e. the app folder), independent of the current working directory.
+Progress is reported as JSON lines on stdout; library banners / tqdm output go to stderr.
 
 Examples:
-  python model_download.py --models-dir models --preset kokoro-82m-zh --source modelscope
-  python model_download.py --models-dir models --preset qwen3-asr-0.6b --source huggingface
-  python model_download.py --models-dir models --url https://www.modelscope.cn/models/Qwen/Qwen3-ASR-0.6B
-  python model_download.py --models-dir models --url https://example.com/some-model.zip
+  python scripts/model_download.py --preset kokoro-82m-zh --source modelscope
+  python scripts/model_download.py --preset qwen3-asr-0.6b --source huggingface
+  python scripts/model_download.py --url https://www.modelscope.cn/models/Qwen/Qwen3-ASR-0.6B
+  python scripts/model_download.py --url https://example.com/some-model.zip
 """
 import argparse
 import json
@@ -284,10 +286,15 @@ def parse_url_to_source(url, default_source):
     raise RuntimeError(f"无法识别的地址：{u}")
 
 
+DEFAULT_MODELS_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "models")
+)
+
+
 def main():
     sys.stdout = sys.stderr
     ap = argparse.ArgumentParser()
-    ap.add_argument("--models-dir", required=True)
+    ap.add_argument("--models-dir", default=DEFAULT_MODELS_DIR)
     ap.add_argument("--preset", default=None)
     ap.add_argument("--source", default="modelscope", choices=["modelscope", "huggingface"])
     ap.add_argument("--url", default=None)

@@ -195,9 +195,13 @@ pub struct AppSettings {
     pub default_kokoro_dir: PathBuf,
     pub default_download_source: String,
     pub models_dir: PathBuf,
+    pub root_dir: PathBuf,
     pub download_script: PathBuf,
     pub download_python: PathBuf,
     pub download_log: Option<PathBuf>,
+    pub bootstrap_script: PathBuf,
+    pub bootstrap_log: Option<PathBuf>,
+    pub runtime_python: PathBuf,
     pub worker: WorkerConfig,
 }
 
@@ -290,6 +294,7 @@ pub struct VoiceApp {
     panel: Option<Panel>,
     window_h: f32,
     region_h: f32,
+    region_scale: f32,
     hwnd: Option<isize>,
     window_styled: bool,
     always_on_top: bool,
@@ -345,6 +350,12 @@ pub struct VoiceApp {
     download_started: Option<Instant>,
     download_error: Option<String>,
     download_done: Option<(String, Instant)>,
+    env_running: bool,
+    env_component: &'static str,
+    env_stage: String,
+    env_started: Option<Instant>,
+    env_error: Option<String>,
+    env_done: Option<Instant>,
     custom_url: String,
     // dictation
     dictation_enabled: bool,
@@ -444,6 +455,7 @@ impl VoiceApp {
             panel: None,
             window_h: COLLAPSED_H,
             region_h: -1.0,
+            region_scale: -1.0,
             hwnd: None,
             window_styled: false,
             always_on_top,
@@ -497,6 +509,12 @@ impl VoiceApp {
             download_started: None,
             download_error: None,
             download_done: None,
+            env_running: false,
+            env_component: "download",
+            env_stage: String::new(),
+            env_started: None,
+            env_error: None,
+            env_done: None,
             custom_url: String::new(),
             dictation_enabled: true,
             auto_enter: false,
@@ -868,6 +886,53 @@ impl VoiceApp {
                 self.download_done = None;
                 self.log_app(&format!("download error: {error}"));
                 self.set_banner(format!("模型下载失败：{error}"));
+            }
+            UiEvent::EnvStatus { message } => {
+                if !self.env_running {
+                    return;
+                }
+                if !message.is_empty() && message != self.env_stage {
+                    self.log_app(&format!("env install: {message}"));
+                    self.env_stage = message;
+                }
+            }
+            UiEvent::EnvDone { python } => {
+                self.env_running = false;
+                self.env_error = None;
+                self.env_done = Some(Instant::now());
+                let p = PathBuf::from(&python);
+                if p.is_file() {
+                    self.settings.download_python = p.clone();
+                    if self.env_component == "asr" {
+                        self.settings.worker.python = p.clone();
+                        self.worker_cfg.python = p.clone();
+                        if matches!(self.worker, Status::Failed(_) | Status::Exited(_))
+                            && asr_model_ready(&self.model_dir)
+                        {
+                            self.log_app("asr runtime installed; respawning worker");
+                            self.apply_model_dir(self.model_dir.clone());
+                        }
+                    }
+                    self.settings.runtime_python = p;
+                }
+                let secs = self.env_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+                let done_msg = if self.env_component == "asr" {
+                    "听写运行环境已就绪"
+                } else {
+                    "运行环境已就绪，现在可以下载模型"
+                };
+                self.log_app(&format!(
+                    "env install done component={} python={} elapsed_s={secs:.1}",
+                    self.env_component,
+                    self.settings.download_python.display()
+                ));
+                self.set_banner(done_msg);
+            }
+            UiEvent::EnvError { error } => {
+                self.env_running = false;
+                self.env_error = Some(error.clone());
+                self.log_app(&format!("env install error: {error}"));
+                self.set_banner(format!("运行环境安装失败：{error}"));
             }
             UiEvent::ModelDirPicked(picked) => {
                 self.picking_model = false;
@@ -1371,8 +1436,13 @@ impl VoiceApp {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
+                    let hint = if e.kind() == std::io::ErrorKind::NotFound {
+                        "；未检测到可用 Python，请先在「模型 → 运行环境」点击「一键安装」"
+                    } else {
+                        ""
+                    };
                     let _ = tx.send(UiEvent::DownloadError {
-                        error: format!("无法启动下载器（{}）：{e}", python.display()),
+                        error: format!("无法启动下载器（{}）：{e}{hint}", python.display()),
                     });
                     return;
                 }
@@ -1437,7 +1507,10 @@ impl VoiceApp {
                         }
                         "error" => {
                             saw_end = true;
-                            let error = v.get("error").and_then(|x| x.as_str()).unwrap_or("未知错误").to_string();
+                            let mut error = v.get("error").and_then(|x| x.as_str()).unwrap_or("未知错误").to_string();
+                            if error.contains("No module named") || error.contains("ModuleNotFoundError") {
+                                error.push_str("；请先在「模型 → 运行环境」点击「一键安装」安装下载依赖");
+                            }
                             let _ = tx.send(UiEvent::DownloadError { error });
                             break;
                         }
@@ -1448,6 +1521,117 @@ impl VoiceApp {
             let _ = child.wait();
             if !saw_end {
                 let _ = tx.send(UiEvent::DownloadError { error: "下载进程意外结束，请查看 logs/download.log".to_string() });
+            }
+        });
+    }
+
+    fn start_env_install(&mut self, component: &'static str) {
+        if self.env_running {
+            return;
+        }
+        let Some(log_path) = self.settings.bootstrap_log.clone() else { return };
+        let script = self.settings.bootstrap_script.clone();
+        if !script.is_file() {
+            let err = format!("找不到环境安装脚本：{}（请确认 scripts 目录完整）", script.display());
+            self.env_error = Some(err.clone());
+            self.log_app(&format!("env install error: {err}"));
+            self.set_banner(format!("运行环境安装失败：{err}"));
+            return;
+        }
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let root = self.settings.root_dir.clone();
+        let mut cmd = Command::new("powershell");
+        cmd.arg("-NoProfile")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-File")
+            .arg(&script)
+            .arg("-Root")
+            .arg(&root)
+            .arg("-Component")
+            .arg(component)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        self.env_running = true;
+        self.env_component = component;
+        self.env_stage = if component == "asr" { "准备安装听写环境…".to_string() } else { "准备安装下载环境…".to_string() };
+        self.env_started = Some(Instant::now());
+        self.env_error = None;
+        self.env_done = None;
+        self.log_app(&format!(
+            "env install start script={} root={} component={component}",
+            script.display(),
+            root.display()
+        ));
+        let tx = self.ui_tx.clone();
+        let fail_script = script.clone();
+        let _ = std::thread::Builder::new().name("env-install".into()).spawn(move || {
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(UiEvent::EnvError {
+                        error: format!("无法启动 PowerShell 环境安装器（{}）：{e}", fail_script.display()),
+                    });
+                    return;
+                }
+            };
+            let stderr = child.stderr.take();
+            let log_path2 = log_path.clone();
+            let _ = std::thread::Builder::new().name("env-install-log".into()).spawn(move || {
+                let Some(stderr) = stderr else { return };
+                let mut sink = File::create(&log_path2).ok();
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if let Some(f) = sink.as_mut() {
+                        let _ = writeln!(f, "{line}");
+                        let _ = f.flush();
+                    }
+                }
+            });
+            let mut saw_end = false;
+            if let Some(stdout) = child.stdout.take() {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+                    match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                        "status" => {
+                            let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            if !msg.is_empty() {
+                                let _ = tx.send(UiEvent::EnvStatus { message: msg });
+                            }
+                        }
+                        "done" => {
+                            saw_end = true;
+                            let python = v.get("python").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let _ = tx.send(UiEvent::EnvDone { python });
+                            break;
+                        }
+                        "error" => {
+                            saw_end = true;
+                            let error = v.get("error").and_then(|x| x.as_str()).unwrap_or("未知错误").to_string();
+                            let _ = tx.send(UiEvent::EnvError { error });
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let _ = child.wait();
+            if !saw_end {
+                let _ = tx.send(UiEvent::EnvError {
+                    error: "环境安装进程意外结束，请查看 logs/env-install.log".to_string(),
+                });
             }
         });
     }
@@ -2197,6 +2381,7 @@ impl VoiceApp {
         let mut use_asr: Option<PathBuf> = None;
         let mut start_dl_preset: Option<(String, String)> = None;
         let mut start_dl_custom = false;
+        let mut start_env_install: Option<&'static str> = None;
         let mut pick_tts: Option<TtsEngine> = None;
         let mut save_source: Option<DownloadSource> = None;
         let mut pick_ref_audio = false;
@@ -2754,10 +2939,11 @@ impl VoiceApp {
 
             }
             SettingsTab::Models => {
-                // Download source (ModelScope / HuggingFace with automatic mirror fallback)
-                settings_header(ui, "下载源", true);
-                settings_group(ui, 44.0, |ui| {
-                    settings_row(ui, 44.0, |ui| {
+                let busy = self.download_running || self.env_running;
+                // Download source (ModelScope / HuggingFace with automatic mirror fallback) + runtime installer
+                settings_header(ui, "下载源与运行环境", true);
+                settings_group(ui, 76.0, |ui| {
+                    settings_row(ui, 40.0, |ui| {
                         ui.label(RichText::new("模型来源").size(13.0).color(SF_LABEL));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut sel = match self.download_source {
@@ -2773,11 +2959,72 @@ impl VoiceApp {
                             }
                         });
                     });
+                    settings_separator(ui);
+                    settings_row(ui, 35.0, |ui| {
+                        ui.label(RichText::new("运行环境").size(13.0).color(SF_LABEL));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (btn_label, btn_tip) = if self.env_running && self.env_component == "download" {
+                                ("安装中…", "正在下载便携 Python 并安装下载依赖，请稍候")
+                            } else if self.env_error.is_some() {
+                                ("重试安装", "重新安装模型下载运行环境（便携 Python + 下载依赖）")
+                            } else {
+                                ("一键安装", "自动安装便携 Python 与模型下载依赖，无需系统预先安装 Python")
+                            };
+                            if ui
+                                .add_enabled(!busy, apple_button(btn_label, false))
+                                .on_hover_text(btn_tip)
+                                .clicked()
+                            {
+                                start_env_install = Some("download");
+                            }
+                            ui.add_space(4.0);
+                            let asr_label = if self.env_running && self.env_component == "asr" {
+                                "安装中…"
+                            } else {
+                                "安装听写"
+                            };
+                            if ui
+                                .add_enabled(!busy, apple_button(asr_label, false))
+                                .on_hover_text(
+                                    "安装便携 Python 与本地听写依赖 qwen-asr（检测到 NVIDIA 显卡时安装 CUDA 版 PyTorch，约 2–3 GB，需几分钟）",
+                                )
+                                .clicked()
+                            {
+                                start_env_install = Some("asr");
+                            }
+                            ui.add_space(6.0);
+                            let (env_text, env_color, env_tip) = if self.env_running {
+                                (
+                                    "正在安装…".to_string(),
+                                    ORANGE,
+                                    format!("安装便携 Python 运行环境：{}（日志 logs/env-install.log）", self.env_stage),
+                                )
+                            } else if let Some(err) = &self.env_error {
+                                ("安装失败".to_string(), SF_RED, err.clone())
+                            } else if self.settings.download_python.is_file() {
+                                (
+                                    "已就绪".to_string(),
+                                    SF_SWITCH_ON,
+                                    format!(
+                                        "当前 Python：{}（模型下载可用；本地听写请点「安装听写」）",
+                                        self.settings.download_python.display()
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "未安装（需 Python）".to_string(),
+                                    ORANGE,
+                                    "未找到可用的内置运行环境，点右侧「一键安装」自动下载便携 Python 与下载依赖".to_string(),
+                                )
+                            };
+                            ui.label(RichText::new(env_text).size(11.5).color(env_color)).on_hover_text(env_tip);
+                        });
+                    });
                 });
 
                 // ASR models
                 settings_header(ui, "语音识别模型 (ASR)", false);
-                settings_group(ui, 73.0, |ui| {
+                settings_group(ui, 65.0, |ui| {
                     for (i, (id, title, note, target)) in ASR_PRESETS.iter().enumerate() {
                         if i > 0 {
                             settings_separator(ui);
@@ -2785,20 +3032,20 @@ impl VoiceApp {
                         let dir = self.settings.models_dir.join(target);
                         let installed = asr_model_ready(&dir);
                         let current = self.model_dir == dir && installed;
-                        settings_row(ui, 36.0, |ui| {
+                        settings_row(ui, 32.0, |ui| {
                             ui.label(RichText::new(format!("{title} · {note}")).size(12.5).color(SF_LABEL));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if installed {
                                     if current {
                                         ui.label(RichText::new("使用中").size(12.0).color(SF_SWITCH_ON));
                                     } else if ui
-                                        .add_enabled(!self.download_running, apple_button("使用", false))
+                                        .add_enabled(!busy, apple_button("使用", false))
                                         .clicked()
                                     {
                                         use_asr = Some(dir.clone());
                                     }
                                 } else if ui
-                                    .add_enabled(!self.download_running, apple_button("下载", false))
+                                    .add_enabled(!busy, apple_button("下载", false))
                                     .clicked()
                                 {
                                     start_dl_preset = Some((id.to_string(), title.to_string()));
@@ -2810,7 +3057,7 @@ impl VoiceApp {
 
                 // TTS models
                 settings_header(ui, "语音播报模型 (TTS)", false);
-                settings_group(ui, 110.0, |ui| {
+                settings_group(ui, 98.0, |ui| {
                     for (i, (id, title, note, eng_key, target)) in TTS_PRESETS.iter().enumerate() {
                         if i > 0 {
                             settings_separator(ui);
@@ -2819,20 +3066,20 @@ impl VoiceApp {
                         let dir = self.settings.models_dir.join(target);
                         let installed = tts_model_ready(engine, &dir);
                         let current = self.tts_engine == engine && self.current_tts_dir() == dir;
-                        settings_row(ui, 36.0, |ui| {
+                        settings_row(ui, 32.0, |ui| {
                             ui.label(RichText::new(format!("{title} · {note}")).size(12.5).color(SF_LABEL));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if installed {
                                     if current {
                                         ui.label(RichText::new("使用中").size(12.0).color(SF_SWITCH_ON));
                                     } else if ui
-                                        .add_enabled(!self.download_running, apple_button("使用", false))
+                                        .add_enabled(!busy, apple_button("使用", false))
                                         .clicked()
                                     {
                                         use_tts = Some((engine, dir.clone()));
                                     }
                                 } else if ui
-                                    .add_enabled(!self.download_running, apple_button("下载", false))
+                                    .add_enabled(!busy, apple_button("下载", false))
                                     .clicked()
                                 {
                                     start_dl_preset = Some((id.to_string(), title.to_string()));
@@ -2841,7 +3088,7 @@ impl VoiceApp {
                         });
                     }
                     settings_separator(ui);
-                    settings_row(ui, 36.0, |ui| {
+                    settings_row(ui, 32.0, |ui| {
                         ui.label(
                             RichText::new(format!("当前目录 · {}", short_path(&self.current_tts_dir())))
                                 .size(12.0)
@@ -2862,11 +3109,11 @@ impl VoiceApp {
 
                 // Custom URL / repo
                 settings_header(ui, "自定义地址", false);
-                settings_group(ui, 40.0, |ui| {
-                    settings_row(ui, 40.0, |ui| {
+                settings_group(ui, 36.0, |ui| {
+                    settings_row(ui, 36.0, |ui| {
                         let w = (ui.available_width() - 62.0).max(120.0);
                         let resp = ui.add_enabled(
-                            !self.download_running,
+                            !busy,
                             egui::TextEdit::singleline(&mut self.custom_url)
                                 .hint_text("模型页链接、owner/name、zip 或直链")
                                 .desired_width(w)
@@ -2878,7 +3125,7 @@ impl VoiceApp {
                         }
                         ui.add_space(6.0);
                         if ui
-                            .add_enabled(!self.download_running, apple_button("下载", false))
+                            .add_enabled(!busy, apple_button("下载", false))
                             .clicked()
                         {
                             start_dl_custom = true;
@@ -2907,8 +3154,18 @@ impl VoiceApp {
                                 .size(11.0)
                                 .color(ORANGE),
                             );
+                        } else if self.env_running {
+                            let secs = self.env_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                            let env_name = if self.env_component == "asr" { "听写环境" } else { "运行环境" };
+                            ui.label(
+                                RichText::new(format!("安装{env_name}：{} · {}s", self.env_stage, secs))
+                                    .size(11.0)
+                                    .color(ORANGE),
+                            );
                         } else if let Some(e) = &self.download_error {
                             ui.label(RichText::new(format!("下载失败：{e}")).size(11.0).color(SF_RED));
+                        } else if let Some(e) = &self.env_error {
+                            ui.label(RichText::new(format!("运行环境安装失败：{e}")).size(11.0).color(SF_RED));
                         } else if let Some((t, _)) = &self.download_done {
                             ui.label(
                                 RichText::new(format!("已下载到 {}", short_path(std::path::Path::new(t))))
@@ -3013,6 +3270,9 @@ impl VoiceApp {
         }
         if start_dl_custom {
             self.start_custom_download();
+        }
+        if let Some(comp) = start_env_install {
+            self.start_env_install(comp);
         }
         if let Some(eng) = pick_tts {
             self.pick_tts_model_dir(eng);
@@ -3281,11 +3541,21 @@ impl VoiceApp {
             self.window_h = want_h;
         }
         if let Some(h) = self.hwnd {
-            if (self.region_h - want_h).abs() > 0.5 {
-                let bottom_r = if self.panel.is_some() { 34 } else { CARD_RADIUS as i32 };
-                win::set_pill_region(h, PILL_W as i32, want_h as i32, CARD_RADIUS as i32, bottom_r);
+            let scale = ctx.pixels_per_point().max(0.5);
+            if (self.region_h - want_h).abs() > 0.5 || (self.region_scale - scale).abs() > 0.001 {
+                let bottom_r = if self.panel.is_some() { 34.0f32 } else { CARD_RADIUS };
+                let w_px = (PILL_W * scale).round().max(1.0) as i32;
+                let h_px = (want_h * scale).round().max(1.0) as i32;
+                let r_top_px = (CARD_RADIUS * scale).round().max(1.0) as i32;
+                let r_bottom_px = (bottom_r * scale).round().max(1.0) as i32;
+                // Exclude the top physical pixel row: Windows 11 DWM paints a 1px light
+                // border there on borderless windows, visible as a white line on some PCs.
+                win::set_pill_region(h, w_px, h_px, r_top_px, r_bottom_px, 1);
                 self.region_h = want_h;
-                self.log_app(&format!("window region updated h={want_h}"));
+                self.region_scale = scale;
+                self.log_app(&format!(
+                    "window region updated h={want_h} scale={scale:.2} px={w_px}x{h_px}"
+                ));
             }
         }
         let body_x = 18.0;

@@ -175,7 +175,7 @@ mod imp {
     use super::*;
     use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreateEllipticRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
+        CombineRgn, CreateEllipticRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_AND, RGN_OR,
     };
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
@@ -269,7 +269,18 @@ mod imp {
     /// Clip the window to its card shape: rounded corners with a distinct top radius (42) and
     /// bottom radius (34 when a panel is open), so the window region matches the painted card
     /// exactly and no transparent crescent shows the desktop behind bright windows.
-    pub fn set_pill_region(hwnd: isize, w: i32, h: i32, r_top: i32, r_bottom: i32) {
+    ///
+    /// `w`, `h` and radii are in physical pixels (scale-aware). `top_inset` clips away the
+    /// topmost physical pixel row because Windows 11 DWM paints a 1px border there on
+    /// borderless windows, which otherwise appears as a white line above the dark card.
+    pub fn set_pill_region(
+        hwnd: isize,
+        w: i32,
+        h: i32,
+        r_top: i32,
+        r_bottom: i32,
+        top_inset: i32,
+    ) {
         unsafe {
             let rt = r_top.clamp(0, (w / 2).min(h / 2));
             let rb = r_bottom.clamp(0, (w / 2).min(h / 2));
@@ -293,6 +304,13 @@ mod imp {
             add(CreateEllipticRgn(w - rt * 2, 0, w, rt * 2));
             add(CreateEllipticRgn(0, h - rb * 2, rb * 2, h));
             add(CreateEllipticRgn(w - rb * 2, h - rb * 2, w, h));
+            if top_inset > 0 {
+                let clip = CreateRectRgn(0, top_inset.min(h), w, h);
+                if !clip.is_null() {
+                    let _ = CombineRgn(acc, acc, clip, RGN_AND);
+                    let _ = DeleteObject(clip);
+                }
+            }
             // On success the system owns the region; on failure we free it ourselves.
             if SetWindowRgn(hwnd as HWND, acc, 1) == 0 {
                 let _ = DeleteObject(acc);
@@ -630,7 +648,15 @@ mod imp {
         false
     }
 
-    pub fn set_pill_region(_hwnd: isize, _w: i32, _h: i32, _r_top: i32, _r_bottom: i32) {}
+    pub fn set_pill_region(
+        _hwnd: isize,
+        _w: i32,
+        _h: i32,
+        _r_top: i32,
+        _r_bottom: i32,
+        _top_inset: i32,
+    ) {
+    }
 
     pub fn make_no_activate(_title: &str, _keep_on_top: bool) -> Result<isize, String> {
         Err("仅 Windows 支持无焦点置顶胶囊条样式".into())

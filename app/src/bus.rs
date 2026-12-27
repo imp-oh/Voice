@@ -97,6 +97,10 @@ pub enum UiEvent {
     DownloadProgress { bytes: u64, files: u64, total: u64, stage: String },
     DownloadDone { target: String },
     DownloadError { error: String },
+    // ---- portable runtime installer ----
+    EnvStatus { message: String },
+    EnvDone { python: String },
+    EnvError { error: String },
     // ---- speech (TTS) sidecar + playback ----
     TtsWorker { gen: u64, state: WorkerState },
     TtsChunk { id: u64, sample_rate: u32, samples: Vec<f32> },

@@ -4,5 +4,4 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export VOICE_STUDIO_ROOT="$ROOT"
-cd "$ROOT/app"
-exec cargo run -q -- "$@"
+exec cargo run -q --manifest-path "$ROOT/app/Cargo.toml" -- "$@"

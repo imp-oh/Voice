@@ -122,6 +122,10 @@ fn resolve_python(root: &Path) -> PathBuf {
     if unix.is_file() {
         return unix;
     }
+    let runtime = root.join("runtime").join("python").join("python.exe");
+    if runtime.is_file() {
+        return runtime;
+    }
     PathBuf::from("python")
 }
 
@@ -141,6 +145,10 @@ fn resolve_tts_python(root: &Path) -> PathBuf {
         return unix;
     }
     resolve_python(root)
+}
+
+fn resolve_runtime_python(root: &Path) -> PathBuf {
+    root.join("runtime").join("python").join("python.exe")
 }
 
 fn print_devices() {
@@ -432,9 +440,13 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         default_kokoro_dir: kokoro_dir,
         default_download_source,
         models_dir,
+        root_dir: root.clone(),
         download_script: root.join("scripts").join("model_download.py"),
         download_python: python.clone(),
         download_log: Some(root.join("logs").join("download.log")),
+        bootstrap_script: root.join("scripts").join("bootstrap_env.ps1"),
+        bootstrap_log: Some(root.join("logs").join("env-install.log")),
+        runtime_python: resolve_runtime_python(&root),
         worker: WorkerConfig {
             python,
             script: root.join("asr").join("asr_worker.py"),
