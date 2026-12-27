@@ -28,7 +28,7 @@ pub struct TtsConfig {
 
 #[derive(Debug)]
 pub enum TtsMsg {
-    Speak { id: u64, text: String, speed: f32 },
+    Speak { id: u64, text: String, speed: f32, style: String },
     Cancel,
     Shutdown,
 }
@@ -165,8 +165,8 @@ fn run_session(gen: u64, cfg: TtsConfig, rx: Receiver<TtsMsg>, ui_tx: Sender<UiE
     // writer loop
     loop {
         match rx.recv() {
-            Ok(TtsMsg::Speak { id, text, speed }) => {
-                let line = serde_json::json!({"type": "tts", "id": id, "text": text, "speed": speed}).to_string();
+            Ok(TtsMsg::Speak { id, text, speed, style }) => {
+                let line = serde_json::json!({"type": "tts", "id": id, "text": text, "speed": speed, "style": style}).to_string();
                 if writeln!(writer, "{line}").and_then(|_| writer.flush()).is_err() {
                     let _ = ui_tx.send(UiEvent::TtsWorker {
                         gen,

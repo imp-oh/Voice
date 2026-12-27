@@ -28,8 +28,8 @@ const CARD_TOP_GAP: f32 = 10.0;
 const HISTORY_LIST_H: f32 = 236.0;
 const HISTORY_FOOTER_H: f32 = 22.0;
 const HISTORY_TOTAL_H: f32 = 376.0; // 84 pill + 10 gap + 246 list + 4 + 22 footer + 10 bottom
-const SETTINGS_BODY_H: f32 = 528.0;
-const SETTINGS_TOTAL_H: f32 = 632.0; // 84 pill + 10 gap + 528 body + 10 bottom
+const SETTINGS_BODY_H: f32 = 328.0;
+const SETTINGS_TOTAL_H: f32 = 432.0; // 84 pill + 10 gap + 328 body + 10 bottom
 const SPEAK_BODY_H: f32 = 150.0;
 const SPEAK_TOTAL_H: f32 = 254.0; // 84 pill + 10 gap + 150 body + 10 bottom
 
@@ -61,6 +61,17 @@ const BTN_ICON: Color32 = Color32::from_rgb(210, 215, 224);
 const MSG_AMBER: Color32 = Color32::from_rgb(242, 112, 20);
 const MSG_INK: Color32 = Color32::from_rgb(255, 255, 255);
 
+/// Speaker presets for read-aloud; instruction is sent as CosyVoice2 instruct2 style.
+const VOICE_PRESETS: &[(&str, &str)] = &[
+    ("默认", ""),
+    ("温柔女声", "用温柔、亲切的年轻女声说这句话。"),
+    ("沉稳男声", "用低沉、沉稳的男声说这句话。"),
+    ("活泼少女", "用活泼、轻快的少女声音说这句话。"),
+    ("新闻播报", "用清晰、标准的新闻播音腔说这句话。"),
+    ("自定义", ""),
+];
+const VOICE_CUSTOM_IDX: usize = VOICE_PRESETS.len() - 1;
+
 pub struct AppSettings {
     pub wav: Option<PathBuf>,
     pub device: Option<String>,
@@ -69,6 +80,9 @@ pub struct AppSettings {
     pub config_file: Option<PathBuf>,
     pub no_inject: bool,
     pub tts: TtsConfig,
+    pub default_speak_speed: f32,
+    pub default_speak_voice_idx: usize,
+    pub default_speak_custom: String,
     pub worker: WorkerConfig,
 }
 
@@ -77,6 +91,13 @@ enum Panel {
     History,
     Settings,
     Speak,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingsTab {
+    Dictation,
+    Speak,
+    Hotkeys,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -175,6 +196,10 @@ pub struct VoiceApp {
     speak_id: u64,
     speak_text: String,
     speak_state: SpeakState,
+    settings_tab: SettingsTab,
+    speak_speed: f32,
+    speak_voice_idx: usize,
+    speak_custom: String,
     // dictation
     dictation_enabled: bool,
     auto_enter: bool,
@@ -194,6 +219,9 @@ impl VoiceApp {
         let slot = new_slot();
         pipeline::spawn_pipeline(audio_rx, ui_tx.clone(), slot.clone());
         let worker_cfg = settings.worker.clone();
+        let speak_speed = settings.default_speak_speed.clamp(0.5, 1.5);
+        let speak_voice_idx = settings.default_speak_voice_idx.min(VOICE_CUSTOM_IDX);
+        let speak_custom = settings.default_speak_custom.clone();
         let model_dir = settings.worker.model_dir.clone();
         asr::spawn_asr_thread(1, worker_cfg.clone(), slot.clone(), ui_tx.clone());
         let hotkey = win::spawn_hotkey_controller(ui_tx.clone(), win::initial_hotkey_config());
@@ -277,6 +305,10 @@ impl VoiceApp {
             speak_id: 0,
             speak_text: String::new(),
             speak_state: SpeakState::Idle,
+            settings_tab: SettingsTab::Dictation,
+            speak_speed,
+            speak_voice_idx,
+            speak_custom,
             dictation_enabled: true,
             auto_enter: false,
             append_space: false,
@@ -730,15 +762,64 @@ impl VoiceApp {
         if let Some(pb) = &self.playback {
             pb.stop();
         }
+        let speed = self.speak_speed.clamp(0.5, 1.5);
+        let style = self.effective_style();
         if let Some(tx) = &self.tts_tx {
-            let _ = tx.send(TtsMsg::Speak { id, text: text.clone(), speed: 1.0 });
+            let _ = tx.send(TtsMsg::Speak { id, text: text.clone(), speed, style: style.clone() });
         }
         let preview: String = text.chars().take(24).collect();
+        let voice = self.voice_label();
         self.log_app(&format!(
-            "speak start id={id} source={source} chars={} text={:?}",
+            "speak start id={id} source={source} chars={} speed={speed:.2} voice={voice} style={style:?} text={:?}",
             text.chars().count(),
             preview
         ));
+    }
+
+    fn voice_label(&self) -> String {
+        let idx = self.speak_voice_idx.min(VOICE_CUSTOM_IDX);
+        if idx == VOICE_CUSTOM_IDX {
+            if self.speak_custom.trim().is_empty() {
+                "自定义(空→默认)".to_string()
+            } else {
+                "自定义".to_string()
+            }
+        } else {
+            VOICE_PRESETS[idx].0.to_string()
+        }
+    }
+
+    fn effective_style(&self) -> String {
+        let idx = self.speak_voice_idx.min(VOICE_CUSTOM_IDX);
+        if idx == VOICE_CUSTOM_IDX {
+            self.speak_custom.trim().to_string()
+        } else {
+            VOICE_PRESETS[idx].1.to_string()
+        }
+    }
+
+    /// Merge a single key into .voice-studio.json without dropping other saved values.
+    fn persist_config(&mut self, key: &str, value: serde_json::Value) {
+        let Some(cf) = self.settings.config_file.as_ref() else { return };
+        if let Some(parent) = cf.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut map = std::fs::read_to_string(cf)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        map.insert(key.to_string(), value);
+        match std::fs::write(cf, serde_json::to_vec_pretty(&serde_json::Value::Object(map)).unwrap_or_default()) {
+            Ok(()) => self.log_app(&format!("settings saved {key} -> {}", cf.display())),
+            Err(e) => self.log_app(&format!("settings save failed: {e}")),
+        }
+    }
+
+    fn save_speak_settings(&mut self) {
+        self.persist_config("speak_speed", serde_json::json!((self.speak_speed * 100.0).round() / 100.0));
+        self.persist_config("speak_voice_idx", serde_json::json!(self.speak_voice_idx));
+        self.persist_config("speak_custom", serde_json::json!(self.speak_custom));
     }
 
     fn stop_speak(&mut self, why: &str) {
@@ -816,16 +897,7 @@ impl VoiceApp {
             return;
         }
         self.log_app(&format!("model dir change: {} -> {}", old.display(), dir.display()));
-        if let Some(cf) = self.settings.config_file.as_ref() {
-            let body = serde_json::json!({ "model_dir": dir.to_string_lossy() });
-            if let Some(parent) = cf.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(cf, serde_json::to_vec_pretty(&body).unwrap_or_default()) {
-                Ok(()) => self.log_app(&format!("settings saved model_dir -> {}", cf.display())),
-                Err(e) => self.log_app(&format!("settings save failed: {e}")),
-            }
-        }
+        self.persist_config("model_dir", serde_json::json!(dir.to_string_lossy()));
         let old_gen = self.worker_gen;
         {
             let (lock, cv) = &*self.slot;
@@ -1171,6 +1243,7 @@ impl VoiceApp {
         let mut toggle_speak_to: Option<bool> = None;
         let mut focus_capture: Option<HotkeyKind> = None;
         let mut do_pick_model = false;
+        let mut save_speak = false;
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
 
@@ -1239,200 +1312,307 @@ impl VoiceApp {
             }
         }
 
-        // Group 1 — input device (System Settings style: grouped rounded cards)
-        settings_header(ui, "输入设备", true);
-        settings_group(ui, 36.0, |ui| {
-            settings_row(ui, 36.0, |ui| {
-                ui.label(RichText::new("输入设备").size(13.0).color(SF_LABEL));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(wav) = &self.settings.wav {
-                        let name = wav
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| wav.display().to_string());
-                        ui.label(RichText::new(format!("回放 · {name}")).size(12.5).color(SF_SECONDARY));
-                    } else {
-                        if ui.add(apple_button("刷新", false)).clicked() {
-                            do_refresh = true;
-                        }
-                        ui.add_space(4.0);
-                        let selected_text = self
-                            .devices
-                            .get(self.selected)
-                            .cloned()
-                            .unwrap_or_else(|| "（无设备）".to_string());
-                        let mut picked: Option<(usize, String)> = None;
-                        egui::ComboBox::from_id_salt("input_device")
-                            .width(220.0)
-                            .selected_text(RichText::new(selected_text).size(12.5).color(SF_LABEL))
-                            .show_ui(ui, |ui| {
-                                if self.devices.is_empty() {
-                                    ui.label(RichText::new("（无设备）").size(12.5).color(SF_TERTIARY));
-                                }
-                                for (i, name) in self.devices.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(self.selected == i, RichText::new(name).size(12.5).color(SF_LABEL))
-                                        .clicked()
-                                    {
-                                        self.selected = i;
-                                        picked = Some((i, name.clone()));
+        // Segmented tabs: 听写 / 播报 / 快捷键
+        let mut tab_idx = match self.settings_tab {
+            SettingsTab::Dictation => 0,
+            SettingsTab::Speak => 1,
+            SettingsTab::Hotkeys => 2,
+        };
+        if apple_segmented(ui, "settings_tabs", &["听写", "播报", "快捷键"], &mut tab_idx) {
+            self.settings_tab = match tab_idx {
+                0 => SettingsTab::Dictation,
+                1 => SettingsTab::Speak,
+                _ => SettingsTab::Hotkeys,
+            };
+            self.log_app(&format!("settings tab -> {:?}", self.settings_tab));
+        }
+        ui.add_space(8.0);
+
+        match self.settings_tab {
+            SettingsTab::Dictation => {
+                        // Group 1 — input device (System Settings style: grouped rounded cards)
+                        settings_header(ui, "输入设备", true);
+                        settings_group(ui, 36.0, |ui| {
+                            settings_row(ui, 36.0, |ui| {
+                                ui.label(RichText::new("输入设备").size(13.0).color(SF_LABEL));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if let Some(wav) = &self.settings.wav {
+                                        let name = wav
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| wav.display().to_string());
+                                        ui.label(RichText::new(format!("回放 · {name}")).size(12.5).color(SF_SECONDARY));
+                                    } else {
+                                        if ui.add(apple_button("刷新", false)).clicked() {
+                                            do_refresh = true;
+                                        }
+                                        ui.add_space(4.0);
+                                        let selected_text = self
+                                            .devices
+                                            .get(self.selected)
+                                            .cloned()
+                                            .unwrap_or_else(|| "（无设备）".to_string());
+                                        let mut picked: Option<(usize, String)> = None;
+                                        egui::ComboBox::from_id_salt("input_device")
+                                            .width(220.0)
+                                            .selected_text(RichText::new(selected_text).size(12.5).color(SF_LABEL))
+                                            .show_ui(ui, |ui| {
+                                                if self.devices.is_empty() {
+                                                    ui.label(RichText::new("（无设备）").size(12.5).color(SF_TERTIARY));
+                                                }
+                                                for (i, name) in self.devices.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_label(self.selected == i, RichText::new(name).size(12.5).color(SF_LABEL))
+                                                        .clicked()
+                                                    {
+                                                        self.selected = i;
+                                                        picked = Some((i, name.clone()));
+                                                    }
+                                                }
+                                            });
+                                        if let Some((i, name)) = picked {
+                                            self.log_app(&format!("select device index={i} name={name:?}"));
+                                        }
                                     }
+                                });
+                            });
+                        });
+
+                        // Group — model directory (defaults to <project>/models/Qwen3-ASR-1.7B, user-pickable)
+                        settings_header(ui, "模型", false);
+                        settings_group(ui, 36.0, |ui| {
+                            settings_row(ui, 36.0, |ui| {
+                                ui.label(RichText::new("模型目录").size(13.0).color(SF_LABEL));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let btn_label = if self.picking_model { "选择中…" } else { "选择…" };
+                                    if ui.add_enabled(!self.picking_model, apple_button(btn_label, false)).clicked() {
+                                        do_pick_model = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(short_path(&self.model_dir)).size(12.0).color(SF_SECONDARY))
+                                            .truncate(),
+                                    );
+                                });
+                            });
+                        });
+
+                        // Group 2 — dictation switches
+                        settings_header(ui, "听写", false);
+                        settings_group(ui, 110.0, |ui| {
+                            toggle_row(ui, "听写模式", &mut self.dictation_enabled, "dictation");
+                            settings_separator(ui);
+                            toggle_row(ui, "自动回车", &mut self.auto_enter, "enter");
+                            settings_separator(ui);
+                            toggle_row(ui, "句末加空格", &mut self.append_space, "space");
+                        });
+
+            }
+            SettingsTab::Speak => {
+                let cur = self.speak_voice_idx.min(VOICE_CUSTOM_IDX);
+                let custom_mode = cur == VOICE_CUSTOM_IDX;
+                settings_header(ui, "朗读", true);
+                let group_h = if custom_mode { 44.0 + 1.0 + 38.0 + 1.0 + 38.0 } else { 44.0 + 1.0 + 38.0 };
+                settings_group(ui, group_h, |ui| {
+                    settings_row(ui, 44.0, |ui| {
+                        ui.label(RichText::new("音色").size(13.0).color(SF_LABEL));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let mut chosen: Option<usize> = None;
+                            for (i, (name, _)) in VOICE_PRESETS.iter().enumerate().rev() {
+                                if apple_chip(ui, name, cur == i).clicked() {
+                                    chosen = Some(i);
+                                }
+                            }
+                            if let Some(i) = chosen {
+                                self.speak_voice_idx = i;
+                                save_speak = true;
+                                self.log_app(&format!("speak voice -> {}", VOICE_PRESETS[i].0));
+                            }
+                        });
+                    });
+                    settings_separator(ui);
+                    settings_row(ui, 38.0, |ui| {
+                        ui.label(RichText::new("语速").size(13.0).color(SF_LABEL));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let vc = if (self.speak_speed - 1.0).abs() < 0.005 { SF_SECONDARY } else { ORANGE };
+                            ui.label(RichText::new(format!("{:.2}×", self.speak_speed)).size(12.0).color(vc));
+                            ui.add_space(8.0);
+                            let before = self.speak_speed;
+                            let _ = apple_slider(ui, "speak_speed", &mut self.speak_speed, 0.5, 1.5, 0.05);
+                            if (self.speak_speed - before).abs() > 1e-4 {
+                                save_speak = true;
+                                self.log_app(&format!("speak speed -> {:.2}", self.speak_speed));
+                            }
+                        });
+                    });
+                    if custom_mode {
+                        settings_separator(ui);
+                        settings_row(ui, 38.0, |ui| {
+                            ui.label(RichText::new("自定义风格").size(13.0).color(SF_LABEL));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.speak_custom)
+                                        .hint_text("用温柔、亲切的年轻女声说这句话。")
+                                        .desired_width(270.0)
+                                        .font(FontId::proportional(12.5))
+                                        .text_color(SF_LABEL),
+                                );
+                                if resp.changed() {
+                                    save_speak = true;
                                 }
                             });
-                        if let Some((i, name)) = picked {
-                            self.log_app(&format!("select device index={i} name={name:?}"));
-                        }
+                        });
                     }
                 });
-            });
-        });
+                ui.add_space(6.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 16.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add_space(2.0);
+                        let (st, sc) = match (&self.tts_status, self.tts_started) {
+                            (_, false) => ("语音模型：首次朗读时自动加载".to_string(), SF_SECONDARY),
+                            (Status::Loading, _) => ("语音模型加载中…".to_string(), SF_SECONDARY),
+                            (Status::Ready { device, .. }, _) => (format!("语音模型就绪 · {}", short_device(device)), SF_SECONDARY),
+                            (Status::Failed(e), _) => (format!("语音模型加载失败：{e}"), SF_RED),
+                            (Status::Exited(_), _) => ("语音模型已退出".to_string(), SF_RED),
+                        };
+                        ui.label(RichText::new(st).size(11.0).color(sc));
+                    },
+                );
+                ui.add_space(3.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 16.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("长文本会自动按句切片，边合成边播放；再次按朗读热键可打断重读。").size(11.0).color(SF_TERTIARY));
+                    },
+                );
+            }
+            SettingsTab::Hotkeys => {
+                        // Group 3 — global hotkeys: click a field and press your own combo (no dropdowns)
+                        settings_header(ui, "全局热键", false);
+                        settings_group(ui, 221.0, |ui| {
+                            settings_row(ui, 36.0, |ui| {
+                                let before = self.hotkey_cfg.toggle.enabled;
+                                ui.label(RichText::new("开始/停止热键").size(13.0).color(SF_LABEL));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let _ = apple_toggle(ui, "hotkey", &mut self.hotkey_cfg.toggle.enabled);
+                                });
+                                if before != self.hotkey_cfg.toggle.enabled {
+                                    toggle_hotkey_to = Some(self.hotkey_cfg.toggle.enabled);
+                                }
+                            });
+                            settings_separator(ui);
+                            settings_row(ui, 36.0, |ui| {
+                                ui.label(RichText::new("开始/停止快捷键").size(13.0).color(SF_LABEL));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let capturing = self.capturing_hotkey == Some(HotkeyKind::Toggle);
+                                    let resp = hotkey_field(
+                                        ui,
+                                        HotkeyKind::Toggle,
+                                        capturing,
+                                        &self.hotkey_cfg.toggle.label,
+                                        self.hotkey_cfg.toggle.enabled,
+                                    );
+                                    if resp.clicked() {
+                                        focus_capture = Some(HotkeyKind::Toggle);
+                                    }
+                                    ui.add_space(8.0);
+                                    let (st, sc) = hotkey_status(
+                                        capturing,
+                                        &self.capture_hint,
+                                        self.hotkey_cfg.toggle.enabled,
+                                        self.hotkey_ok,
+                                        &self.hotkey_detail,
+                                    );
+                                    ui.label(RichText::new(st).size(12.0).color(sc));
+                                });
+                            });
+                            settings_separator(ui);
+                            settings_row(ui, 36.0, |ui| {
+                                let before = self.hotkey_cfg.commit.enabled;
+                                ui.label(RichText::new("预交上屏热键").size(13.0).color(SF_LABEL));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let _ = apple_toggle(ui, "hotkey_commit", &mut self.hotkey_cfg.commit.enabled);
+                                });
+                                if before != self.hotkey_cfg.commit.enabled {
+                                    toggle_commit_to = Some(self.hotkey_cfg.commit.enabled);
+                                }
+                            });
+                            settings_separator(ui);
+                            settings_row(ui, 36.0, |ui| {
+                                ui.label(RichText::new("上屏快捷键").size(13.0).color(SF_LABEL));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let capturing = self.capturing_hotkey == Some(HotkeyKind::Commit);
+                                    let resp = hotkey_field(
+                                        ui,
+                                        HotkeyKind::Commit,
+                                        capturing,
+                                        &self.hotkey_cfg.commit.label,
+                                        self.hotkey_cfg.commit.enabled,
+                                    );
+                                    if resp.clicked() {
+                                        focus_capture = Some(HotkeyKind::Commit);
+                                    }
+                                    ui.add_space(8.0);
+                                    let (st, sc) = hotkey_status(
+                                        capturing,
+                                        &self.capture_hint,
+                                        self.hotkey_cfg.commit.enabled,
+                                        self.hotkey_commit_ok,
+                                        &self.hotkey_commit_detail,
+                                    );
+                                    ui.label(RichText::new(st).size(12.0).color(sc));
+                                });
+                            });
+                            settings_separator(ui);
+                            settings_row(ui, 36.0, |ui| {
+                                let before = self.hotkey_cfg.speak.enabled;
+                                ui.label(RichText::new("朗读热键").size(13.0).color(SF_LABEL));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let _ = apple_toggle(ui, "hotkey_speak", &mut self.hotkey_cfg.speak.enabled);
+                                });
+                                if before != self.hotkey_cfg.speak.enabled {
+                                    toggle_speak_to = Some(self.hotkey_cfg.speak.enabled);
+                                }
+                            });
+                            settings_separator(ui);
+                            settings_row(ui, 36.0, |ui| {
+                                ui.label(RichText::new("朗读快捷键").size(13.0).color(SF_LABEL));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let capturing = self.capturing_hotkey == Some(HotkeyKind::Speak);
+                                    let resp = hotkey_field(
+                                        ui,
+                                        HotkeyKind::Speak,
+                                        capturing,
+                                        &self.hotkey_cfg.speak.label,
+                                        self.hotkey_cfg.speak.enabled,
+                                    );
+                                    if resp.clicked() {
+                                        focus_capture = Some(HotkeyKind::Speak);
+                                    }
+                                    ui.add_space(8.0);
+                                    let (st, sc) = hotkey_status(
+                                        capturing,
+                                        &self.capture_hint,
+                                        self.hotkey_cfg.speak.enabled,
+                                        self.hotkey_speak_ok,
+                                        &self.hotkey_speak_detail,
+                                    );
+                                    ui.label(RichText::new(st).size(12.0).color(sc));
+                                });
+                            });
+                        });
 
-        // Group — model directory (defaults to <project>/models/Qwen3-ASR-1.7B, user-pickable)
-        settings_header(ui, "模型", false);
-        settings_group(ui, 36.0, |ui| {
-            settings_row(ui, 36.0, |ui| {
-                ui.label(RichText::new("模型目录").size(13.0).color(SF_LABEL));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let btn_label = if self.picking_model { "选择中…" } else { "选择…" };
-                    if ui.add_enabled(!self.picking_model, apple_button(btn_label, false)).clicked() {
-                        do_pick_model = true;
-                    }
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(short_path(&self.model_dir)).size(12.0).color(SF_SECONDARY))
-                            .truncate(),
-                    );
-                });
-            });
-        });
+            }
+        }
 
-        // Group 2 — dictation switches
-        settings_header(ui, "听写", false);
-        settings_group(ui, 110.0, |ui| {
-            toggle_row(ui, "听写模式", &mut self.dictation_enabled, "dictation");
-            settings_separator(ui);
-            toggle_row(ui, "自动回车", &mut self.auto_enter, "enter");
-            settings_separator(ui);
-            toggle_row(ui, "句末加空格", &mut self.append_space, "space");
-        });
-
-        // Group 3 — global hotkeys: click a field and press your own combo (no dropdowns)
-        settings_header(ui, "全局热键", false);
-        settings_group(ui, 221.0, |ui| {
-            settings_row(ui, 36.0, |ui| {
-                let before = self.hotkey_cfg.toggle.enabled;
-                ui.label(RichText::new("开始/停止热键").size(13.0).color(SF_LABEL));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let _ = apple_toggle(ui, "hotkey", &mut self.hotkey_cfg.toggle.enabled);
-                });
-                if before != self.hotkey_cfg.toggle.enabled {
-                    toggle_hotkey_to = Some(self.hotkey_cfg.toggle.enabled);
-                }
-            });
-            settings_separator(ui);
-            settings_row(ui, 36.0, |ui| {
-                ui.label(RichText::new("开始/停止快捷键").size(13.0).color(SF_LABEL));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let capturing = self.capturing_hotkey == Some(HotkeyKind::Toggle);
-                    let resp = hotkey_field(
-                        ui,
-                        HotkeyKind::Toggle,
-                        capturing,
-                        &self.hotkey_cfg.toggle.label,
-                        self.hotkey_cfg.toggle.enabled,
-                    );
-                    if resp.clicked() {
-                        focus_capture = Some(HotkeyKind::Toggle);
-                    }
-                    ui.add_space(8.0);
-                    let (st, sc) = hotkey_status(
-                        capturing,
-                        &self.capture_hint,
-                        self.hotkey_cfg.toggle.enabled,
-                        self.hotkey_ok,
-                        &self.hotkey_detail,
-                    );
-                    ui.label(RichText::new(st).size(12.0).color(sc));
-                });
-            });
-            settings_separator(ui);
-            settings_row(ui, 36.0, |ui| {
-                let before = self.hotkey_cfg.commit.enabled;
-                ui.label(RichText::new("预交上屏热键").size(13.0).color(SF_LABEL));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let _ = apple_toggle(ui, "hotkey_commit", &mut self.hotkey_cfg.commit.enabled);
-                });
-                if before != self.hotkey_cfg.commit.enabled {
-                    toggle_commit_to = Some(self.hotkey_cfg.commit.enabled);
-                }
-            });
-            settings_separator(ui);
-            settings_row(ui, 36.0, |ui| {
-                ui.label(RichText::new("上屏快捷键").size(13.0).color(SF_LABEL));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let capturing = self.capturing_hotkey == Some(HotkeyKind::Commit);
-                    let resp = hotkey_field(
-                        ui,
-                        HotkeyKind::Commit,
-                        capturing,
-                        &self.hotkey_cfg.commit.label,
-                        self.hotkey_cfg.commit.enabled,
-                    );
-                    if resp.clicked() {
-                        focus_capture = Some(HotkeyKind::Commit);
-                    }
-                    ui.add_space(8.0);
-                    let (st, sc) = hotkey_status(
-                        capturing,
-                        &self.capture_hint,
-                        self.hotkey_cfg.commit.enabled,
-                        self.hotkey_commit_ok,
-                        &self.hotkey_commit_detail,
-                    );
-                    ui.label(RichText::new(st).size(12.0).color(sc));
-                });
-            });
-            settings_separator(ui);
-            settings_row(ui, 36.0, |ui| {
-                let before = self.hotkey_cfg.speak.enabled;
-                ui.label(RichText::new("朗读热键").size(13.0).color(SF_LABEL));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let _ = apple_toggle(ui, "hotkey_speak", &mut self.hotkey_cfg.speak.enabled);
-                });
-                if before != self.hotkey_cfg.speak.enabled {
-                    toggle_speak_to = Some(self.hotkey_cfg.speak.enabled);
-                }
-            });
-            settings_separator(ui);
-            settings_row(ui, 36.0, |ui| {
-                ui.label(RichText::new("朗读快捷键").size(13.0).color(SF_LABEL));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let capturing = self.capturing_hotkey == Some(HotkeyKind::Speak);
-                    let resp = hotkey_field(
-                        ui,
-                        HotkeyKind::Speak,
-                        capturing,
-                        &self.hotkey_cfg.speak.label,
-                        self.hotkey_cfg.speak.enabled,
-                    );
-                    if resp.clicked() {
-                        focus_capture = Some(HotkeyKind::Speak);
-                    }
-                    ui.add_space(8.0);
-                    let (st, sc) = hotkey_status(
-                        capturing,
-                        &self.capture_hint,
-                        self.hotkey_cfg.speak.enabled,
-                        self.hotkey_speak_ok,
-                        &self.hotkey_speak_detail,
-                    );
-                    ui.label(RichText::new(st).size(12.0).color(sc));
-                });
-            });
-        });
-
-        // Footer — status line on the left, destructive quit on the right
-        ui.add_space(6.0);
+        // Footer — pinned near the bottom of the body; status line left, destructive quit right
+        let rem = ui.available_height() - 24.0 - 6.0;
+        ui.add_space(rem.max(6.0));
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 24.0),
             Layout::left_to_right(Align::Center),
@@ -1498,6 +1678,9 @@ impl VoiceApp {
         if do_quit {
             self.log_app("quit requested from settings panel");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if save_speak {
+            self.save_speak_settings();
         }
     }
 
@@ -2136,6 +2319,99 @@ fn hotkey_status(capturing: bool, hint: &Option<String>, enabled: bool, ok: bool
     } else {
         ("注册失败（被占用）".to_string(), AMBER)
     }
+}
+
+/// Apple-style segmented control (dark track, rounded active pill).
+fn apple_segmented(ui: &mut egui::Ui, salt: &str, options: &[&str], selected: &mut usize) -> bool {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, 9.0, Color32::from_rgb(15, 17, 23));
+    let n = options.len().max(1) as f32;
+    let seg_w = rect.width() / n;
+    let mut changed = false;
+    for (i, label) in options.iter().enumerate() {
+        let seg = Rect::from_min_size(
+            Pos2::new(rect.left() + seg_w * i as f32, rect.top()),
+            Vec2::new(seg_w, rect.height()),
+        );
+        let id = egui::Id::unique(("seg", salt, i));
+        let resp = ui.interact(seg, id, Sense::click());
+        if resp.clicked() && *selected != i {
+            *selected = i;
+            changed = true;
+        }
+        let active = *selected == i;
+        if active {
+            painter.rect_filled(seg.shrink(3.0), 7.0, SF_CELL_HOVER);
+        } else if resp.hovered() {
+            painter.rect_filled(seg.shrink(3.0), 7.0, Color32::from_rgb(30, 33, 42));
+        }
+        let color = if active { SF_LABEL } else { SF_SECONDARY };
+        painter.text(
+            seg.center(),
+            egui::Align2::CENTER_CENTER,
+            (*label).to_string(),
+            FontId::proportional(12.5),
+            color,
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+    changed
+}
+
+/// Rounded preset chip (selected = warm orange tint).
+fn apple_chip(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let fill = if selected { Color32::from_rgb(64, 48, 20) } else { SF_CELL };
+    let text_color = if selected { ORANGE } else { SF_LABEL };
+    let mut btn = egui::Button::new(RichText::new(label.to_owned()).size(12.0).color(text_color))
+        .fill(fill)
+        .corner_radius(13.0)
+        .min_size(Vec2::new(0.0, 25.0));
+    if selected {
+        btn = btn.stroke(Stroke::new(1.0, Color32::from_rgb(122, 84, 28)));
+    }
+    ui.add(btn)
+}
+
+/// Minimal Apple-style slider: 4px track, orange fill, white knob with soft shadow.
+fn apple_slider(ui: &mut egui::Ui, salt: &str, value: &mut f32, min: f32, max: f32, step: f32) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(176.0, 26.0), Sense::hover());
+    let resp = ui.interact(rect, egui::Id::unique(("slider", salt)), Sense::click_and_drag());
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let x0 = rect.left() + 9.0;
+            let x1 = rect.right() - 9.0;
+            let t = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+            let raw = min + (max - min) * t;
+            let q = ((raw / step).round() * step).clamp(min, max);
+            let q = (q * 100.0).round() / 100.0;
+            if (*value - q).abs() > 1e-4 {
+                *value = q;
+            }
+        }
+    }
+    let t = ((*value - min) / (max - min)).clamp(0.0, 1.0);
+    let painter = ui.painter();
+    let cy = rect.center().y;
+    let x0 = rect.left() + 9.0;
+    let x1 = rect.right() - 9.0;
+    let kx = x0 + (x1 - x0) * t;
+    painter.rect_filled(
+        Rect::from_min_max(Pos2::new(x0, cy - 2.0), Pos2::new(x1, cy + 2.0)),
+        2.0,
+        SF_CELL_HOVER,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(Pos2::new(x0, cy - 2.0), Pos2::new(kx.max(x0 + 2.0), cy + 2.0)),
+        2.0,
+        ORANGE,
+    );
+    painter.circle_filled(Pos2::new(kx, cy + 0.8), 8.5, Color32::from_black_alpha(60));
+    painter.circle_filled(Pos2::new(kx, cy), 8.0, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Apple HIG switch: 40×24 track, white knob, green when on, animated ~200ms.

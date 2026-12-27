@@ -350,6 +350,18 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         .tts_model
         .or(saved_tts_model)
         .unwrap_or_else(|| root.join("models").join("CosyVoice2-0.5B"));
+    let cfg_val: serde_json::Value = std::fs::read_to_string(&config_file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let default_speak_speed = cfg_val
+        .get("speak_speed")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1.0)
+        .clamp(0.5, 1.5);
+    let default_speak_voice_idx = cfg_val.get("speak_voice_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let default_speak_custom = cfg_val.get("speak_custom").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let cosyvoice_root = root.join("tts").join("CosyVoice");
     let tts_cfg = TtsConfig {
         python: resolve_tts_python(&root),
@@ -371,6 +383,9 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         config_file: Some(config_file),
         no_inject: cli.no_inject,
         tts: tts_cfg,
+        default_speak_speed,
+        default_speak_voice_idx,
+        default_speak_custom,
         worker: WorkerConfig {
             python,
             script: root.join("asr").join("asr_worker.py"),

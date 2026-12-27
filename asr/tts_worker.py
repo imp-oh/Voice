@@ -2,24 +2,34 @@
 """CosyVoice2 streaming TTS sidecar (stdio JSON lines, UTF-8).
 
 Protocol (one JSON object per line):
-  -> {"type":"tts","id":1,"text":"...","speed":1.0}
+  -> {"type":"tts","id":1,"text":"...","speed":1.0,"style":""}
      {"type":"cancel"}            cancel the utterance currently being synthesized
      {"type":"ping"} / {"type":"quit"}
   <- {"type":"ready","model":"...","device":"cuda:0","load_s":3.2,"sample_rate":24000}
      {"type":"audio","id":1,"chunk":1,"sample_rate":24000,"pcm_f32_b64":"<base64 LE f32 mono>"}
-     {"type":"done","id":1,"chunks":3,"elapsed_ms":1234,"audio_s":3.21,"first_ms":420}
+     {"type":"done","id":1,"chunks":3,"sentences":2,"elapsed_ms":1234,"audio_s":3.21,"first_ms":420}
      {"type":"error","id":1,"error":"..."} / {"type":"fatal","error":"..."} / {"type":"pong"} / {"type":"bye"}
 
-Only the newest queued request is kept; a newly arriving request (or "cancel") aborts the
-in-flight stream after its current audio chunk so a stop/new read feels immediate.
+Notes:
+- `style` empty -> zero-shot with the bundled reference voice ("default" speaker cache).
+- `style` non-empty -> voice-style instruction (CosyVoice2 instruct2); `<|endofprompt|>` is appended
+  automatically. Examples: "用温柔、亲切的年轻女声说这句话。" / "用低沉、沉稳的男声说这句话。"
+- Long text is split into sentence-sized chunks and synthesized one chunk after another, streaming
+  every audio chunk immediately, so playback starts after the first short sentence and long
+  articles keep playing while later sentences are still being generated.
+- Only the newest queued request is kept; a newer request (or "cancel") aborts the in-flight
+  utterance after its current audio chunk so a stop/new read feels immediate.
 """
 import argparse
 import base64
 import json
 import os
+import re
 import sys
 import threading
 import time
+
+import numpy as np
 
 _emit_lock = threading.Lock()
 
@@ -28,6 +38,156 @@ def emit(obj):
     with _emit_lock:
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
         sys.stdout.flush()
+
+
+class StreamStretch:
+    """Streaming WSOLA time-stretch (constant pitch) for CosyVoice2 streaming output.
+
+    CosyVoice2 only honours `speed` in non-streaming mode; its streaming path ignores it.
+    WSOLA overlap-add keeps streaming latency low while changing speed without shifting pitch.
+    """
+
+    def __init__(self, speed, frame=1024, delta=192):
+        self.speed = float(speed)
+        self.F = frame
+        self.Hs = frame // 2
+        self.delta = delta
+        n = np.arange(self.F, dtype=np.float32)
+        self.win = (0.5 - 0.5 * np.cos(2.0 * np.pi * n / self.F)).astype(np.float32)
+        self.buf = np.zeros(0, dtype=np.float32)
+        self.buf_start = 0
+        self.pos = None
+        self.ideal = None
+        self.prev_second = None
+        self.ola_tail = None
+
+    def _seg(self, s_abs):
+        i = s_abs - self.buf_start
+        seg = self.buf[i:i + self.F]
+        if seg.size < self.F:
+            seg = np.concatenate([seg, np.zeros(self.F - seg.size, dtype=np.float32)])
+        return seg
+
+    def _next_frame(self, final):
+        F, Hs, delta = self.F, self.Hs, self.delta
+        buf_end = self.buf_start + self.buf.size
+        target = self.buf_start if self.ideal is None else self.ideal + int(round(Hs * self.speed))
+        if not final:
+            s_lo, s_hi = max(self.buf_start, target - delta), target + delta
+            if buf_end < s_hi + F:
+                return None
+        else:
+            s_lo = max(self.buf_start, target - delta)
+            s_hi = min(target + delta, buf_end)
+            if s_hi < s_lo:
+                return None
+        if self.prev_second is None or s_hi <= s_lo:
+            s = max(self.buf_start, min(target, s_hi))
+        else:
+            starts = np.arange(s_lo, s_hi + 1)
+            offs = starts - self.buf_start
+            idx = offs[:, None] + np.arange(Hs, dtype=np.int64)[None, :]
+            cand = np.zeros((starts.size, Hs), dtype=np.float32)
+            ok = idx < self.buf.size
+            if ok.any():
+                cand[ok] = self.buf[idx[ok]]
+            dots = (cand @ self.prev_second).astype(np.float64)
+            span = float(dots.max() - dots.min())
+            if span > 0.0:
+                # slight preference for candidates closest to the ideal grid keeps tempo exact
+                dots -= (np.abs(starts - target) / max(1, delta)) * span * 0.05
+            s = int(starts[int(np.argmax(dots))])
+        seg = self._seg(s)
+        win = seg * self.win
+        first = win[:Hs]
+        if self.ola_tail is not None:
+            first = first + self.ola_tail
+        self.ola_tail = win[Hs:].copy()
+        self.prev_second = seg[Hs:].copy()
+        self.pos = s
+        self.ideal = target
+        if s - self.buf_start > 4 * F:
+            drop = (s - self.buf_start) - F
+            self.buf = self.buf[drop:]
+            self.buf_start += drop
+        return first
+
+    def push(self, x):
+        self.buf = np.concatenate([self.buf, np.asarray(x, dtype=np.float32)])
+        outs = []
+        while True:
+            fr = self._next_frame(False)
+            if fr is None:
+                break
+            outs.append(fr)
+        return np.concatenate(outs) if outs else np.zeros(0, dtype=np.float32)
+
+    def flush(self):
+        outs = []
+        guard = 0
+        while guard < 100000:
+            guard += 1
+            if self.ideal is not None and self.ideal + self.Hs >= self.buf_start + self.buf.size:
+                break
+            fr = self._next_frame(True)
+            if fr is None:
+                break
+            outs.append(fr)
+        if self.ola_tail is not None:
+            outs.append(self.ola_tail)
+            self.ola_tail = None
+        return np.concatenate(outs) if outs else np.zeros(0, dtype=np.float32)
+
+
+def split_text(text, max_len=None):
+    """Split text into sentence-ish chunks so streaming starts early and stays bounded."""
+    text = re.sub(r"\s+", " ", (text or "").strip())
+    if not text:
+        return []
+    if max_len is None:
+        ascii_ratio = sum(1 for c in text if ord(c) < 128) / max(1, len(text))
+        max_len = 110 if ascii_ratio > 0.85 else 54
+    parts = re.split(r"(?<=[。！？!?；;\n])", text)
+    chunks = []
+    buf = ""
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if len(part) <= max_len:
+            if len(buf) + len(part) <= max_len:
+                buf += part
+            else:
+                if buf:
+                    chunks.append(buf)
+                buf = part
+            continue
+        if buf:
+            chunks.append(buf)
+            buf = ""
+        sub = re.split(r"(?<=[，,、：:])", part)
+        sbuf = ""
+        for s in sub:
+            if len(sbuf) + len(s) <= max_len:
+                sbuf += s
+            else:
+                if sbuf:
+                    chunks.append(sbuf)
+                sbuf = s
+        if sbuf:
+            while len(sbuf) > max_len:
+                cut = sbuf[:max_len]
+                # prefer cutting at a space for latin text
+                sp = cut.rfind(" ")
+                if sp > max_len // 2:
+                    cut = sbuf[:sp]
+                chunks.append(cut.strip())
+                sbuf = sbuf[len(cut):].lstrip()
+            if sbuf.strip():
+                chunks.append(sbuf.strip())
+    if buf.strip():
+        chunks.append(buf.strip())
+    return [c for c in chunks if c]
 
 
 def main():
@@ -133,66 +293,107 @@ def main():
             speed = float(req.get("speed") or 1.0)
         except Exception:
             speed = 1.0
+        speed = min(2.0, max(0.5, speed))
+        instruct = (req.get("style") or "").strip()
         mid = int(req.get("id", mid))
-        if not text:
-            emit({"type": "done", "id": mid, "chunks": 0, "elapsed_ms": 0, "audio_s": 0.0})
+        chunks_text = split_text(text)
+        if not text or not chunks_text:
+            emit({"type": "done", "id": mid, "chunks": 0, "sentences": 0, "elapsed_ms": 0, "audio_s": 0.0})
             continue
+        if instruct and "<|endofprompt|>" not in instruct:
+            instruct = instruct.rstrip() + "<|endofprompt|>"
 
         t1 = time.time()
         n = 0
         dur = 0.0
         first_ms = None
         cancelled = False
-        gen = None
-        try:
-            set_all_random_seed(0)
-            gen = engine.inference_zero_shot(
-                tts_text=text,
-                prompt_text="",
-                prompt_wav="",
-                zero_shot_spk_id="default",
-                stream=True,
-                speed=speed,
-            )
-            for out in gen:
-                with cond:
-                    newest = state["newest"]
-                    quit_now = state["quit"]
-                if newest != mid or quit_now:
+        for chunk_text in chunks_text:
+            with cond:
+                if state["newest"] != mid or state["quit"]:
                     cancelled = True
                     break
-                wav = out["tts_speech"]
-                arr = wav.detach().cpu().numpy().reshape(-1).astype("float32") if hasattr(wav, "detach") else wav.reshape(-1).astype("float32")
-                n += 1
-                dur += len(arr) / engine.sample_rate
-                if first_ms is None:
-                    first_ms = round((time.time() - t1) * 1000)
-                emit({
-                    "type": "audio",
-                    "id": mid,
-                    "chunk": n,
-                    "sample_rate": int(engine.sample_rate),
-                    "pcm_f32_b64": base64.b64encode(arr.tobytes()).decode("ascii"),
-                })
-            if cancelled:
-                try:
-                    if gen is not None:
+            gen = None
+            stretch = StreamStretch(speed) if abs(speed - 1.0) > 0.01 else None
+            try:
+                set_all_random_seed(0)
+                if instruct:
+                    gen = engine.inference_instruct2(
+                        tts_text=chunk_text,
+                        instruct_text=instruct,
+                        prompt_wav=prompt_wav,
+                        stream=True,
+                        speed=speed,
+                    )
+                else:
+                    gen = engine.inference_zero_shot(
+                        tts_text=chunk_text,
+                        prompt_text="",
+                        prompt_wav="",
+                        zero_shot_spk_id="default",
+                        stream=True,
+                        speed=speed,
+                    )
+                for out in gen:
+                    with cond:
+                        newest = state["newest"]
+                        quit_now = state["quit"]
+                    if newest != mid or quit_now:
+                        cancelled = True
+                        break
+                    wav = out["tts_speech"]
+                    arr = wav.detach().cpu().numpy().reshape(-1).astype("float32") if hasattr(wav, "detach") else wav.reshape(-1).astype("float32")
+                    if stretch is not None and arr.size:
+                        arr = stretch.push(arr)
+                    if arr.size == 0:
+                        continue
+                    n += 1
+                    dur += len(arr) / engine.sample_rate
+                    if first_ms is None:
+                        first_ms = round((time.time() - t1) * 1000)
+                    emit({
+                        "type": "audio",
+                        "id": mid,
+                        "chunk": n,
+                        "sample_rate": int(engine.sample_rate),
+                        "pcm_f32_b64": base64.b64encode(arr.tobytes()).decode("ascii"),
+                    })
+            except Exception as e:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+                emit({"type": "error", "id": mid, "error": str(e)})
+                cancelled = True
+                break
+            finally:
+                if gen is not None:
+                    try:
                         gen.close()
-                except Exception:
-                    pass
-            else:
-                emit({
-                    "type": "done",
-                    "id": mid,
-                    "chunks": n,
-                    "elapsed_ms": round((time.time() - t1) * 1000),
-                    "audio_s": round(dur, 2),
-                    "first_ms": first_ms,
-                })
-        except Exception as e:  # noqa: BLE001
-            import traceback
-            traceback.print_exc()
-            emit({"type": "error", "id": mid, "error": str(e)})
+                    except Exception:
+                        pass
+            if cancelled:
+                break
+            if stretch is not None:
+                rest = stretch.flush()
+                if rest.size:
+                    n += 1
+                    dur += len(rest) / engine.sample_rate
+                    emit({
+                        "type": "audio",
+                        "id": mid,
+                        "chunk": n,
+                        "sample_rate": int(engine.sample_rate),
+                        "pcm_f32_b64": base64.b64encode(rest.tobytes()).decode("ascii"),
+                    })
+        if not cancelled:
+            emit({
+                "type": "done",
+                "id": mid,
+                "chunks": n,
+                "sentences": len(chunks_text),
+                "elapsed_ms": round((time.time() - t1) * 1000),
+                "audio_s": round(dur, 2),
+                "first_ms": first_ms,
+            })
 
     emit({"type": "bye"})
 
