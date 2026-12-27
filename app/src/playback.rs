@@ -16,6 +16,8 @@ pub enum PlayCmd {
     Play { id: u64, sample_rate: u32, samples: Vec<f32> },
     End { id: u64 },
     Stop,
+    /// Change the live playback rate (0.5..1.5) without touching queued audio or position.
+    SetSpeed(f32),
 }
 
 pub struct PlaybackHandle {
@@ -36,44 +38,48 @@ impl PlaybackHandle {
     pub fn stop(&self) {
         let _ = self.tx.send(PlayCmd::Stop);
     }
+
+    pub fn set_speed(&self, speed: f32) {
+        let _ = self.tx.send(PlayCmd::SetSpeed(speed.clamp(0.5, 1.5)));
+    }
 }
 
-/// Streaming linear-interpolation resampler (state carries across chunks).
+/// Streaming linear-interpolation resampler with a live playback-rate multiplier.
+/// `base_step` converts source rate to device rate; `speed` multiplies how many source
+/// samples are consumed per output sample, so changing speed takes effect on the very next
+/// output sample while keeping the current fractional position and queued audio intact.
 struct LinearResampler {
-    step: f64,
+    base_step: f64,
+    speed: f64,
     pos: f64,
     prev: f32,
     started: bool,
-    passthrough: bool,
 }
 
 impl LinearResampler {
     fn new(src: u32, dst: u32) -> Self {
-        if src == 0 || dst == 0 || src == dst {
-            return Self { step: 1.0, pos: 0.0, prev: 0.0, started: false, passthrough: true };
-        }
-        Self { step: src as f64 / dst as f64, pos: 0.0, prev: 0.0, started: false, passthrough: false }
+        let base_step = if src == 0 || dst == 0 { 1.0 } else { src as f64 / dst as f64 };
+        Self { base_step, speed: 1.0, pos: 0.0, prev: 0.0, started: false }
+    }
+
+    fn set_speed(&mut self, speed: f32) {
+        self.speed = speed.clamp(0.5, 2.0) as f64;
     }
 
     fn push(&mut self, src: &[f32], out: &mut VecDeque<f32>) {
-        if self.passthrough {
-            for &x in src {
-                out.push_back(x);
-            }
-            return;
-        }
+        let step = self.base_step * self.speed;
         for &x in src {
             if !self.started {
                 self.prev = x;
                 self.started = true;
-                self.pos = self.step;
+                self.pos = step;
                 out.push_back(x);
                 continue;
             }
             while self.pos < 1.0 {
                 let v = self.prev + (x - self.prev) * self.pos as f32;
                 out.push_back(v);
-                self.pos += self.step;
+                self.pos += step;
             }
             self.pos -= 1.0;
             self.prev = x;
@@ -96,6 +102,7 @@ where
     let mut cur_id: u64 = 0;
     let mut end_id: Option<u64> = None;
     let mut cur_src_sr = out_sr;
+    let mut speed: f32 = 1.0;
     let mut rs = LinearResampler::new(out_sr, out_sr);
     let stream = device
         .build_output_stream::<T, _, _>(
@@ -112,6 +119,7 @@ where
                                 cur_id = id;
                                 cur_src_sr = sample_rate;
                                 rs = LinearResampler::new(sample_rate, out_sr);
+                                rs.set_speed(speed);
                             }
                             rs.push(&samples, &mut queue);
                         }
@@ -124,6 +132,10 @@ where
                             cur_id = 0;
                             end_id = None;
                             queue.clear();
+                        }
+                        PlayCmd::SetSpeed(s) => {
+                            speed = s.clamp(0.5, 1.5);
+                            rs.set_speed(speed);
                         }
                     }
                 }
@@ -166,4 +178,33 @@ pub fn spawn_playback(ui_tx: Sender<UiEvent>) -> Result<PlaybackHandle, String> 
         other => return Err(format!("不支持的输出采样格式：{other}")),
     };
     Ok(PlaybackHandle { tx, stream })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_speed_changes_output_size_in_place() {
+        let mut rs = LinearResampler::new(24000, 48000);
+        let mut out = VecDeque::new();
+        rs.push(&vec![0.25f32; 4800], &mut out);
+        let normal = out.len();
+        assert!((normal as i64 - 9600).abs() <= 2, "normal={normal}");
+
+        // Live speed 1.5x (no reset): the same 4800 source samples produce ~2/3 as many outputs.
+        out.clear();
+        rs.set_speed(1.5);
+        rs.push(&vec![0.25f32; 4800], &mut out);
+        let fast = out.len();
+        assert!((fast as i64 - 6400).abs() <= 2, "fast={fast}");
+
+        // Slower 0.75x produces ~4/3 of the 1.0x output count, still without rebuilding state.
+        out.clear();
+        rs.set_speed(0.75);
+        rs.push(&vec![0.25f32; 4800], &mut out);
+        let slow = out.len();
+        assert!((slow as i64 - 12800).abs() <= 2, "slow={slow}");
+        assert!(out.iter().all(|v| (*v - 0.25).abs() < 1e-6));
+    }
 }

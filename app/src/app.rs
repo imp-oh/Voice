@@ -33,6 +33,8 @@ const SETTINGS_BODY_H: f32 = 462.0;
 const SETTINGS_TOTAL_H: f32 = 566.0; // 84 pill + 10 gap + 462 body + 10 bottom
 const SPEAK_BODY_H: f32 = 162.0;
 const SPEAK_TOTAL_H: f32 = 266.0; // 84 pill + 10 gap + 162 body + 10 bottom
+const MASCOT_FRAME_SIZE: usize = 192;
+static MASCOT_FRAMES_RGBA: &[u8] = include_bytes!("../mascot_frames_192.rgba");
 
 const WINDOW_BG: Color32 = Color32::from_rgb(11, 12, 16);
 const PILL_BG: Color32 = Color32::from_rgb(23, 25, 31);
@@ -271,8 +273,7 @@ pub struct VoiceApp {
     level_smooth: f32,
     levels: Vec<f32>,
     time: f32,
-    mascot_x: f32,
-    mascot_facing: f32,
+    mascot_tex: [egui::TextureHandle; 4],
 
     banner: Option<(String, Instant)>,
     copied_tick: Option<Instant>,
@@ -348,6 +349,7 @@ impl VoiceApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: AppSettings) -> Self {
         setup_style(&cc.egui_ctx);
         install_system_fonts(&cc.egui_ctx);
+        let mascot_tex = load_mascot_textures(&cc.egui_ctx);
 
         let (ui_tx, ui_rx) = mpsc::channel();
         let (audio_tx, audio_rx) = mpsc::channel();
@@ -413,8 +415,7 @@ impl VoiceApp {
             level_smooth: 0.0,
             levels: Vec::new(),
             time: 0.0,
-            mascot_x: 50.0,
-            mascot_facing: 1.0,
+            mascot_tex,
             banner: None,
             copied_tick: None,
             frames: 0,
@@ -652,9 +653,9 @@ impl VoiceApp {
                         let p = PathBuf::from(&path);
                         if !p.is_file() {
                             self.set_banner("参考音频文件不存在");
-                        } else if !matches!(ext.as_str(), "wav" | "flac" | "ogg") {
+                        } else if !matches!(ext.as_str(), "wav" | "flac" | "ogg" | "mp3") {
                             self.log_app(&format!("ref audio rejected ext={ext} path={path}"));
-                            self.set_banner("参考音频请使用 wav / flac / ogg 格式");
+                            self.set_banner("参考音频请使用 wav / flac / ogg / mp3 格式");
                         } else {
                             self.speak_ref_wav = Some(path.clone());
                             self.speak_voice_idx = VOICE_CUSTOM_IDX;
@@ -1039,10 +1040,11 @@ impl VoiceApp {
         self.speak_text = text.clone();
         self.speak_state = SpeakState::Loading;
         self.panel = Some(Panel::Speak);
+        let speed = self.speak_speed.clamp(0.5, 1.5);
         if let Some(pb) = &self.playback {
+            pb.set_speed(speed);
             pb.stop();
         }
-        let speed = self.speak_speed.clamp(0.5, 1.5);
         let mut use_ref_wav: Option<String> = None;
         let mut use_ref_text = String::new();
         let (style, voice) = match self.tts_engine {
@@ -1070,10 +1072,12 @@ impl VoiceApp {
             }
         };
         if let Some(tx) = &self.tts_tx {
+            // Synthesize at natural 1.0x; speech rate is a live playback-rate multiplier so
+            // changing speed never re-synthesizes or restarts the current utterance.
             let _ = tx.send(TtsMsg::Speak {
                 id,
                 text: text.clone(),
-                speed,
+                speed: 1.0,
                 style: style.clone(),
                 voice: voice.clone(),
                 ref_wav: use_ref_wav.clone().unwrap_or_default(),
@@ -1091,7 +1095,7 @@ impl VoiceApp {
             None => String::new(),
         };
         self.log_app(&format!(
-            "speak start id={id} source={source} engine={} chars={} speed={speed:.2} voice={voice_label} style={style:?}{ref_note} text={:?}",
+            "speak start id={id} source={source} engine={} chars={} rate={speed:.2} voice={voice_label} style={style:?}{ref_note} text={:?}",
             self.tts_engine.as_str(),
             text.chars().count(),
             preview
@@ -1390,11 +1394,11 @@ impl VoiceApp {
         }
         self.speak_speed = speed;
         self.save_speak_settings();
-        self.log_app(&format!("speak speed -> {:.2}", speed));
-        if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) && !self.speak_text.is_empty() {
-            let text = self.speak_text.clone();
-            self.begin_speak(text, "speed-change");
+        if let Some(pb) = &self.playback {
+            pb.set_speed(speed);
         }
+        let live = matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking);
+        self.log_app(&format!("speak rate -> {:.2} live={live} (no re-synthesis)", speed));
     }
 
     fn pick_ref_audio(&mut self) {
@@ -1412,9 +1416,9 @@ impl VoiceApp {
         self.log_app("ref audio picker opened");
         let _ = std::thread::Builder::new().name("pick-ref-audio".into()).spawn(move || {
             let picked = rfd::FileDialog::new()
-                .set_title("选择参考音频（6–20 秒清晰人声，wav / flac / ogg）")
+                .set_title("选择参考音频（6–20 秒清晰人声，wav / flac / ogg / mp3）")
                 .set_directory(start)
-                .add_filter("音频 (wav / flac / ogg)", &["wav", "flac", "ogg"])
+                .add_filter("音频 (wav / flac / ogg / mp3)", &["wav", "flac", "ogg", "mp3"])
                 .add_filter("所有文件", &["*"])
                 .pick_file();
             let _ = tx.send(UiEvent::SpeakRefPicked(picked.map(|p| p.to_string_lossy().to_string())));
@@ -1879,6 +1883,7 @@ impl VoiceApp {
         let mut save_source: Option<DownloadSource> = None;
         let mut pick_ref_audio = false;
         let mut clear_ref_audio = false;
+        let mut live_speed: Option<f32> = None;
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
 
@@ -2125,7 +2130,7 @@ impl VoiceApp {
                             let _ = apple_slider(ui, "speak_speed", &mut self.speak_speed, 0.5, 1.5, 0.05);
                             if (self.speak_speed - before).abs() > 1e-4 {
                                 save_speak = true;
-                                self.log_app(&format!("speak speed -> {:.2}", self.speak_speed));
+                                live_speed = Some(self.speak_speed);
                             }
                         });
                     });
@@ -2228,7 +2233,7 @@ impl VoiceApp {
                 ui.add_space(3.0);
                 let hints: [&str; 2] = match eng {
                     TtsEngine::CosyVoice2 if custom_mode => [
-                        "参考音频：6–20 秒清晰人声（wav/flac/ogg，≥16kHz、≤30 秒），选中后按参考音频克隆。",
+                        "参考音频：6–20 秒清晰人声（wav/flac/ogg/mp3，≥16kHz、≤30 秒），选中后按参考音频克隆。",
                         "未选参考音频时用「风格描述」控制语气；填写参考文字可提升克隆相似度。",
                     ],
                     TtsEngine::CosyVoice2 => [
@@ -2640,6 +2645,12 @@ impl VoiceApp {
             self.persist_config("download_source", serde_json::json!(src.as_str()));
             self.log_app(&format!("download source -> {}", src.as_str()));
         }
+        if let Some(sp) = live_speed {
+            if let Some(pb) = &self.playback {
+                pb.set_speed(sp);
+            }
+            self.log_app(&format!("speak rate -> {:.2} (settings)", sp));
+        }
         if pick_ref_audio {
             self.pick_ref_audio();
         }
@@ -2673,7 +2684,7 @@ impl VoiceApp {
         let pill_area = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(PILL_W, PILL_H));
 
         // hit regions (window-local points)
-        let toggle_rect = Rect::from_center_size(Pos2::new(80.0, 42.0), Vec2::new(118.0, 58.0));
+        let toggle_rect = Rect::from_center_size(Pos2::new(48.0, 42.0), Vec2::new(62.0, 64.0));
         // four circular buttons: same diameter (BTN_R), same hit area, 54px pitch
         let gear_rect = Rect::from_center_size(Pos2::new(337.0, 42.0), Vec2::splat(50.0));
         let chat_rect = Rect::from_center_size(Pos2::new(391.0, 42.0), Vec2::splat(50.0));
@@ -2716,7 +2727,7 @@ impl VoiceApp {
             self.drag_anchor = None;
         }
 
-        // ---- mascot: animated shiba-inu buddy with headphones (idle / listening / reading aloud) ----
+        // ---- waveform: independent audio feedback (orange -> yellow while listening, amber while reading) ----
         let listening = self.call_active;
         let tts_active = matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking);
         let speaking = !listening && tts_active;
@@ -2728,32 +2739,9 @@ impl VoiceApp {
             MascotMood::Idle
         };
         let now = self.time;
-        let toggle_hovered = r_toggle.hovered() || r_mic.hovered();
-        let toggle_pressed = r_toggle.is_pointer_button_down_on() || r_mic.is_pointer_button_down_on();
-        let (th, _, tp) = btn_state(ctx, "status_block", toggle_hovered, false, toggle_pressed);
-        let active_now = mood != MascotMood::Idle;
-        let (target_x, target_face, step_phase, moving) = mascot_path(now, active_now);
-        let dt = ctx.input(|i| i.stable_dt).min(0.05).max(0.001);
-        self.mascot_x += (target_x - self.mascot_x) * (1.0 - (-dt / 0.055).exp());
-        self.mascot_facing += (target_face - self.mascot_facing) * (1.0 - (-dt / 0.09).exp());
-        draw_mascot(
-            &painter,
-            self.mascot_x,
-            64.0,
-            now,
-            mood,
-            self.mascot_facing,
-            step_phase,
-            moving,
-            self.level_smooth,
-            th,
-            tp > 0.35,
-        );
-
-        // ---- waveform: orange -> yellow while listening, muted grey while idle ----
-        let bars = 16usize;
-        let bx0 = 140.0f32;
-        let bx1 = 262.0f32;
+        let bars = 20usize;
+        let bx0 = 94.0f32;
+        let bx1 = 282.0f32;
         let gap = (bx1 - bx0) / bars as f32;
         let mut lv = vec![0f32; bars];
         let n = self.levels.len().min(bars);
@@ -2766,13 +2754,17 @@ impl VoiceApp {
             let i_f = i as f32;
             let t01 = i_f / (bars - 1) as f32;
             let (h, col) = if listening {
-                // live level + a travelling shimmer keeps the bars flowing between syllables
                 let v = v.clamp(0.0, 1.0);
                 let shimmer = 0.5 + 0.5 * (now * 5.6 - i_f * 0.52).sin();
-                let h = 5.0 + v.powf(0.6) * 30.0 + shimmer * (4.0 + 6.0 * v);
+                let h = 5.0 + v.powf(0.60) * 25.0 + shimmer * (3.0 + 5.0 * v);
                 (h, mix(ORANGE, YELLOW, t01))
+            } else if speaking {
+                let shimmer = 0.5 + 0.5 * (now * 5.2 - i_f * 0.55).sin();
+                let travel = 0.5 + 0.5 * (now * 4.2 - i_f * 0.62).sin();
+                let vp = (0.48 + 0.34 * (now * 5.0 - i_f * 0.60).sin()).clamp(0.0, 1.0);
+                let h = 5.0 + vp.powf(0.7) * 12.0 + shimmer * 4.0 + travel * 2.5;
+                (h, mix(AMBER, ORANGE, 0.30 + 0.50 * t01))
             } else {
-                // idle: muted neutral bars with one slow wave drifting left -> right
                 let x1 = ((now * 0.35) % 1.6) - 0.3;
                 let bump = |x: f32| (-((t01 - x) * 5.0).powi(2)).exp();
                 let env = bump(x1) * 0.8 + 0.10;
@@ -2782,9 +2774,37 @@ impl VoiceApp {
                 (h, col)
             };
             let x = bx0 + gap * (i_f + 0.5);
-            let bar = Rect::from_center_size(Pos2::new(x, 42.0), Vec2::new(4.2, h.min(42.0)));
+            let bar = Rect::from_center_size(Pos2::new(x, 42.0), Vec2::new(4.2, h.clamp(4.0, 38.0)));
             painter.rect_filled(bar, 2.1, col);
         }
+
+        // ---- cute anime chibi icon (left): big sparkly eyes, blush, cat-ear headphones ----
+        let toggle_hovered = r_toggle.hovered() || r_mic.hovered();
+        let toggle_pressed = r_toggle.is_pointer_button_down_on() || r_mic.is_pointer_button_down_on();
+        let (th, _, tp) = btn_state(ctx, "status_block", toggle_hovered, false, toggle_pressed);
+        let blink = mood == MascotMood::Idle && (now % 3.4) < 0.11;
+        let frame = match mood {
+            MascotMood::Idle => {
+                if blink {
+                    1
+                } else {
+                    0
+                }
+            }
+            MascotMood::Listening => 2,
+            MascotMood::Speaking => 3,
+        };
+        draw_mascot(
+            &painter,
+            &self.mascot_tex[frame],
+            48.0,
+            42.0,
+            now,
+            mood,
+            self.level_smooth,
+            th,
+            tp > 0.35,
+        );
 
         // ---- circular buttons: one diameter, one icon box, one gentle motion language ----
         let gear_on = self.panel == Some(Panel::Settings);
@@ -3298,311 +3318,163 @@ enum MascotMood {
     Speaking,
 }
 
-/// Ping-pong stroll between x=50 and x=116 while active; returns (x, facing, step_phase, moving).
-fn mascot_path(now: f32, active: bool) -> (f32, f32, f32, f32) {
-    const HOME: f32 = 50.0;
-    const RIGHT: f32 = 116.0;
-    if !active {
-        return (HOME + 0.8 * (now * 1.3).sin(), 1.0, 0.0, 0.0);
-    }
-    let walk_t = 1.85;
-    let pause = 0.42;
-    let cycle = 2.0 * (walk_t + pause);
-    let p = (now % cycle + cycle) % cycle;
-    let two_pi_2 = 4.0 * std::f32::consts::PI;
-    if p < walk_t {
-        let prog = p / walk_t;
-        (HOME + (RIGHT - HOME) * prog, 1.0, prog * two_pi_2, 1.0)
-    } else if p < walk_t + pause {
-        (RIGHT, 1.0, 0.0, 0.0)
-    } else if p < 2.0 * walk_t + pause {
-        let prog = (p - walk_t - pause) / walk_t;
-        (RIGHT - (RIGHT - HOME) * prog, -1.0, prog * two_pi_2, 1.0)
-    } else {
-        (HOME, -1.0, 0.0, 0.0)
-    }
+fn load_mascot_textures(ctx: &egui::Context) -> [egui::TextureHandle; 4] {
+    let bytes_per_frame = MASCOT_FRAME_SIZE * MASCOT_FRAME_SIZE * 4;
+    std::array::from_fn(|i| {
+        let slice = &MASCOT_FRAMES_RGBA[i * bytes_per_frame..(i + 1) * bytes_per_frame];
+        let img = egui::ColorImage::from_rgba_unmultiplied([MASCOT_FRAME_SIZE, MASCOT_FRAME_SIZE], slice);
+        ctx.load_texture(format!("mascot_frame_{i}"), img, egui::TextureOptions::LINEAR)
+    })
 }
 
-fn poly(painter: &egui::Painter, pts: Vec<Pos2>, fill: Color32) {
-    painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+fn draw_star4(painter: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+    let w = r * 0.24;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x - r, c.y),
+            Pos2::new(c.x, c.y - w),
+            Pos2::new(c.x + r, c.y),
+            Pos2::new(c.x, c.y + w),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x, c.y - r),
+            Pos2::new(c.x + w, c.y),
+            Pos2::new(c.x, c.y + r),
+            Pos2::new(c.x - w, c.y),
+        ],
+        color,
+        Stroke::NONE,
+    ));
 }
 
-/// Cute shiba puppy wearing headphones. All coordinates are relative to `cx` (lane position)
-/// and `floor_y` (where the paws touch). Mood changes face and body language:
-///  - Idle: seated, breathing, occasional blink and ear twitch, tiny ω smile
-///  - Listening: wide sparkly eyes, panting tongue, bobbing walk cycle, wagging tail
-///  - Speaking: closed happy eyes, animated open mouth, floating music notes, cheerful stroll
+fn draw_music_note(painter: &egui::Painter, pos: Pos2, s: f32, col: Color32) {
+    let head = Pos2::new(pos.x, pos.y + s * 2.2);
+    painter.circle_filled(head, s, col);
+    let stem_x = head.x + s * 0.85;
+    let top = Pos2::new(stem_x, head.y - s * 6.4);
+    painter.line_segment([Pos2::new(stem_x, head.y), top], Stroke::new(s * 0.75, col));
+    painter.line_segment(
+        [top, Pos2::new(stem_x + s * 1.9, top.y + s * 1.25)],
+        Stroke::new(s * 0.75, col),
+    );
+}
+
+fn draw_rotated_image(painter: &egui::Painter, tex: &egui::TextureHandle, center: Pos2, size: Vec2, angle: f32) {
+    let mut mesh = egui::epaint::Mesh::with_texture(tex.id());
+    let (sa, ca) = angle.sin_cos();
+    let hw = size.x * 0.5;
+    let hh = size.y * 0.5;
+    let corners = [(-hw, -hh, 0.0, 0.0), (hw, -hh, 1.0, 0.0), (hw, hh, 1.0, 1.0), (-hw, hh, 0.0, 1.0)];
+    for (x, y, u, v) in corners {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(center.x + x * ca - y * sa, center.y + x * sa + y * ca),
+            uv: Pos2::new(u, v),
+            color: Color32::WHITE,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Cute AI-drawn chibi anime cat-girl mascot (four transparent frames: idle, blink, listen, speak).
+/// The sprite itself comes from the generated 2x2 expression sheet; life is added in code with
+/// breathing, hopping, gentle tilting/sway, orbiting sparkles and music notes independent of the waveform.
 #[allow(clippy::too_many_arguments)]
 fn draw_mascot(
     painter: &egui::Painter,
+    tex: &egui::TextureHandle,
     cx: f32,
-    floor_y: f32,
+    cy: f32,
     now: f32,
     mood: MascotMood,
-    facing: f32,
-    step_phase: f32,
-    moving: f32,
     level: f32,
     hover: f32,
     pressed: bool,
 ) {
-    let tan = Color32::from_rgb(233, 166, 100);
-    let tan_dark = Color32::from_rgb(198, 130, 74);
-    let tan_hi = Color32::from_rgb(246, 190, 128);
-    let cream = Color32::from_rgb(253, 241, 224);
-    let ink = Color32::from_rgb(54, 34, 28);
-    let pink = Color32::from_rgb(244, 142, 134);
-    let ear_inner = Color32::from_rgb(246, 186, 168);
-    let hp = Color32::from_rgb(38, 40, 49);
-    let hp_hi = Color32::from_rgb(86, 92, 108);
-
     let idle = mood == MascotMood::Idle;
-    let breath = if idle { (now * 1.8).sin() * 0.5 } else { 0.0 };
-    let sw = step_phase.sin();
-    let bob = if idle { 0.0 } else { moving * sw.abs() * 1.7 };
-    let squish = if pressed { 1.1 } else { 0.0 };
-    let body_cy = if idle { floor_y - 10.5 - breath * 0.45 + squish * 0.4 } else { floor_y - 15.0 - bob + squish * 0.4 };
-    let head_cy = body_cy - 13.6 - (if idle { breath * 0.35 } else { 0.0 }) + squish;
-    let lean = if idle { 0.0 } else { facing * moving * 0.9 };
+    let listening = mood == MascotMood::Listening;
+    let speaking = mood == MascotMood::Speaking;
 
-    // soft warm halo while active
+    let hop = match mood {
+        MascotMood::Listening => (now * 5.4).sin().abs() * 2.5,
+        MascotMood::Speaking => (now * 6.2).sin().abs() * 1.9,
+        MascotMood::Idle => 0.0,
+    };
+    let breath = if idle { (now * 1.7).sin() } else { 0.0 };
+    let sway = if idle {
+        (now * 1.25).sin() * 0.8
+    } else if listening {
+        (now * 4.0).sin() * 1.1
+    } else {
+        (now * 4.6).sin() * 1.3
+    };
+    let tilt = if idle {
+        (now * 1.3).sin() * 0.022
+    } else if listening {
+        (now * 4.2).sin() * 0.055
+    } else {
+        (now * 4.8).sin() * 0.040
+    };
+    let scale = if pressed {
+        0.93
+    } else if hover > 0.5 {
+        1.025
+    } else {
+        1.0
+    };
+    let size = 68.0 * scale * (1.0 + 0.012 * breath);
+    let center = Pos2::new(cx + sway, cy - hop + 0.4 * breath);
+
+    // soft coloured halo while active (audio waveform stays completely independent on the right)
     if !idle {
         let halo = 0.5 + 0.5 * (now * 3.2).sin();
-        let col = if mood == MascotMood::Speaking { AMBER } else { ORANGE };
-        painter.circle_filled(Pos2::new(cx, head_cy + 4.0), 23.5 + halo * 2.0, col.gamma_multiply(0.11));
+        let col = if speaking { AMBER } else { ORANGE };
+        painter.circle_filled(Pos2::new(cx, cy - 1.0), 29.0 + halo * 2.0, col.gamma_multiply(0.13));
     }
 
-    // ground shadow
+    // ground shadow (shrinks slightly as she hops)
     painter.rect_filled(
-        Rect::from_center_size(Pos2::new(cx, floor_y + 0.6), Vec2::new(26.0 - bob * 0.5, 4.6)),
-        2.3,
-        Color32::from_black_alpha(86),
+        Rect::from_center_size(Pos2::new(cx, 77.2), Vec2::new((25.0 - hop * 1.5).max(15.0), 4.2)),
+        2.1,
+        Color32::from_black_alpha(90),
     );
 
-    // legs (hidden when seated; two alternate-step paws when active)
-    if !idle {
-        let leg_top = body_cy + 5.2;
-        let leg_bot = floor_y - 1.2;
-        for k in 0..2 {
-            let sgn = if k == 0 { -1.0 } else { 1.0 };
-            let swing = sw * sgn * 3.6 * moving;
-            let lift = (sw * sgn).max(0.0) * 2.6 * moving;
-            let lx = cx + sgn * 4.4 + swing;
-            let ly = leg_bot - lift;
-            painter.line_segment(
-                [Pos2::new(cx + sgn * 4.0, leg_top), Pos2::new(lx, ly)],
-                Stroke::new(4.0, tan_dark),
-            );
-            painter.circle_filled(Pos2::new(lx, ly + 0.3), 2.35, cream);
+    draw_rotated_image(painter, tex, center, Vec2::splat(size), tilt);
+
+    if listening {
+        // orbiting sparkles around the waving chibi
+        for k in 0..3 {
+            let phase = ((now * 1.45 + k as f32 * 0.37) % 1.0 + 1.0) % 1.0;
+            let ang = now * 1.3 + k as f32 * 2.09;
+            let rad = 25.0 + phase * 2.5;
+            let pos = Pos2::new(cx + ang.cos() * rad, cy - 5.0 + ang.sin() * rad * 0.50);
+            let alpha = (1.0 - phase).clamp(0.0, 1.0);
+            let star_size = 1.5 + 1.7 * alpha + 0.35 * level.clamp(0.0, 1.0);
+            draw_star4(painter, pos, star_size, mix(ORANGE, YELLOW, 0.5).gamma_multiply(alpha * 0.95));
         }
-    }
-
-    // curly wagging tail behind the body
-    let side = if facing >= 0.0 { 1.0 } else { -1.0 };
-    let wag = (now * if idle { 2.8 } else { 7.5 }).sin() * (if idle { 0.18 } else { 0.38 });
-    let p0 = Pos2::new(cx + side * 8.5, body_cy + 4.0);
-    let p1 = Pos2::new(cx + side * (15.0 + wag * 2.0), body_cy + 1.5);
-    let p2 = Pos2::new(cx + side * (15.8 + wag * 3.0), body_cy - 4.2);
-    let p3 = Pos2::new(cx + side * (12.0 + wag * 2.0), body_cy - 6.2);
-    let tail_pts = vec![p0, p1, p2, p3];
-    painter.add(egui::Shape::line(tail_pts.clone(), Stroke::new(3.4, tan_dark)));
-    for p in &tail_pts[1..] {
-        painter.circle_filled(*p, 1.7, tan_dark);
-    }
-    painter.circle_filled(p3, 2.1, tan_hi);
-
-    // body + cream belly
-    let body_rect = Rect::from_center_size(Pos2::new(cx + lean, body_cy), Vec2::new(22.5, 17.5));
-    painter.rect_filled(body_rect, 8.8, tan);
-    painter.rect_filled(
-        Rect::from_center_size(Pos2::new(cx + lean, body_cy + 2.2), Vec2::new(12.5, 10.5)),
-        5.2,
-        cream,
-    );
-
-    // ears (perk up when listening; twitch now and then when idle)
-    let ear_twitch = if idle && (now % 3.9) < 0.15 { -1.8 } else { 0.0 };
-    let ear_perk = if mood == MascotMood::Listening { -1.7 } else { 0.0 };
-    let hx = cx + lean;
-    poly(
-        painter,
-        vec![
-            Pos2::new(hx - 12.8, head_cy - 4.0),
-            Pos2::new(hx - 14.0, head_cy - 18.0 + ear_twitch + ear_perk + squish),
-            Pos2::new(hx - 3.4, head_cy - 10.4),
-        ],
-        tan,
-    );
-    poly(
-        painter,
-        vec![
-            Pos2::new(hx + 12.8, head_cy - 4.0),
-            Pos2::new(hx + 14.0, head_cy - 18.0 + ear_twitch + ear_perk + squish),
-            Pos2::new(hx + 3.4, head_cy - 10.4),
-        ],
-        tan,
-    );
-    poly(
-        painter,
-        vec![
-            Pos2::new(hx - 10.6, head_cy - 7.2),
-            Pos2::new(hx - 12.2, head_cy - 14.8 + ear_perk * 0.75 + ear_twitch),
-            Pos2::new(hx - 5.2, head_cy - 10.6),
-        ],
-        ear_inner,
-    );
-    poly(
-        painter,
-        vec![
-            Pos2::new(hx + 10.6, head_cy - 7.2),
-            Pos2::new(hx + 12.2, head_cy - 14.8 + ear_perk * 0.75 + ear_twitch),
-            Pos2::new(hx + 5.2, head_cy - 10.6),
-        ],
-        ear_inner,
-    );
-
-    // head
-    painter.circle_filled(Pos2::new(hx, head_cy), 12.3, tan);
-    // soft top highlight
-    painter.circle_filled(Pos2::new(hx - 3.6, head_cy - 7.2), 5.2, tan_hi.gamma_multiply(0.45));
-
-    // cream muzzle
-    painter.circle_filled(Pos2::new(hx - 4.2, head_cy + 4.4), 5.9, cream);
-    painter.circle_filled(Pos2::new(hx + 4.2, head_cy + 4.4), 5.9, cream);
-    painter.circle_filled(Pos2::new(hx, head_cy + 4.8), 5.4, cream);
-
-    // blush
-    let blush = pink.gamma_multiply(0.50 + 0.18 * hover);
-    painter.circle_filled(Pos2::new(hx - 9.0, head_cy + 2.4), 2.3, blush);
-    painter.circle_filled(Pos2::new(hx + 9.0, head_cy + 2.4), 2.3, blush);
-
-    // eyes
-    let ey = head_cy - 1.6;
-    match mood {
-        MascotMood::Idle => {
-            let blink = (now % 3.6) < 0.13;
-            for sgn in [-1.0f32, 1.0f32] {
-                let ex = hx + sgn * 5.0;
-                if blink {
-                    painter.line_segment(
-                        [Pos2::new(ex - 1.9, ey), Pos2::new(ex + 1.9, ey)],
-                        Stroke::new(1.9, ink),
-                    );
-                } else {
-                    painter.circle_filled(Pos2::new(ex, ey), 1.8, ink);
-                    painter.circle_filled(Pos2::new(ex - 0.55, ey - 0.55), 0.58, Color32::WHITE);
-                }
-            }
-        }
-        MascotMood::Listening => {
-            let excite = 0.35 + 0.35 * level.clamp(0.0, 1.0);
-            for sgn in [-1.0f32, 1.0f32] {
-                let ex = hx + sgn * 5.0;
-                painter.circle_filled(Pos2::new(ex, ey), 2.15 + excite * 0.4, ink);
-                painter.circle_filled(Pos2::new(ex - 0.65, ey - 0.72), 0.72, Color32::WHITE);
-            }
-        }
-        MascotMood::Speaking => {
-            for sgn in [-1.0f32, 1.0f32] {
-                let ex = hx + sgn * 5.0;
-                painter.add(egui::Shape::line(
-                    vec![
-                        Pos2::new(ex - 2.2, ey + 0.8),
-                        Pos2::new(ex, ey - 1.15),
-                        Pos2::new(ex + 2.2, ey + 0.8),
-                    ],
-                    Stroke::new(1.8, ink),
-                ));
-            }
-        }
-    }
-
-    // nose + mouth
-    poly(
-        painter,
-        vec![
-            Pos2::new(hx - 1.9, head_cy + 2.2),
-            Pos2::new(hx + 1.9, head_cy + 2.2),
-            Pos2::new(hx, head_cy + 3.9),
-        ],
-        ink,
-    );
-    match mood {
-        MascotMood::Idle => {
-            painter.line_segment(
-                [Pos2::new(hx, head_cy + 3.9), Pos2::new(hx, head_cy + 4.8)],
-                Stroke::new(1.15, ink),
-            );
-            painter.add(egui::Shape::line(
-                vec![
-                    Pos2::new(hx - 2.5, head_cy + 4.9),
-                    Pos2::new(hx - 1.2, head_cy + 6.0),
-                    Pos2::new(hx, head_cy + 5.1),
-                    Pos2::new(hx + 1.2, head_cy + 6.0),
-                    Pos2::new(hx + 2.5, head_cy + 4.9),
-                ],
-                Stroke::new(1.15, ink),
-            ));
-        }
-        MascotMood::Listening => {
-            let pant = 0.5 + 0.5 * level.clamp(0.0, 1.0);
-            let mouth_r = 2.2 + pant * 0.9;
-            let mc = Pos2::new(hx, head_cy + 5.6);
-            painter.circle_filled(mc, mouth_r + 0.5, Color32::from_rgb(78, 35, 34));
-            painter.circle_filled(Pos2::new(hx, mc.y + 1.1), mouth_r * 0.68, pink);
-        }
-        MascotMood::Speaking => {
-            let open = 0.35 + 0.65 * (0.5 + 0.5 * (now * 11.5).sin());
-            painter.line_segment(
-                [Pos2::new(hx, head_cy + 3.9), Pos2::new(hx, head_cy + 4.8)],
-                Stroke::new(1.1, ink),
-            );
-            let mouth_rect = Rect::from_center_size(
-                Pos2::new(hx, head_cy + 5.5 + 0.45 * open),
-                Vec2::new(4.4, 1.5 + 3.2 * open),
-            );
-            painter.rect_filled(mouth_rect, 1.7, Color32::from_rgb(78, 35, 34));
-            if open > 0.28 {
-                painter.circle_filled(Pos2::new(hx, head_cy + 5.75 + 0.7 * open), 1.35, pink);
-            }
-        }
-    }
-
-    // headphones: band over the head + earcups with a warm accent
-    let r_band = 15.2;
-    let mut band_pts = Vec::new();
-    for i in 0..=16 {
-        let a = std::f32::consts::PI * 1.06 + (std::f32::consts::PI * 0.88) * (i as f32 / 16.0);
-        band_pts.push(Pos2::new(hx + a.cos() * r_band, head_cy + a.sin() * r_band));
-    }
-    painter.add(egui::Shape::line(band_pts.clone(), Stroke::new(2.7, hp)));
-    for p in [band_pts[0], band_pts[8], band_pts[16]] {
-        painter.circle_filled(p, 1.2, hp_hi);
-    }
-    for sgn in [-1.0f32, 1.0f32] {
-        let cup = Pos2::new(hx + sgn * 13.2, head_cy - 0.3 + squish * 0.5);
-        painter.rect_filled(Rect::from_center_size(cup, Vec2::new(5.6, 10.2)), 2.7, hp);
-        painter.rect_filled(Rect::from_center_size(cup, Vec2::new(2.2, 4.2)), 1.1, ORANGE.gamma_multiply(0.9));
-    }
-
-    // floating music notes while reading aloud
-    if mood == MascotMood::Speaking {
+    } else if speaking {
+        // little music notes drifting up beside her while reading aloud
         for k in 0..2 {
             let phase = ((now * 0.85 + k as f32 * 0.5) % 1.0 + 1.0) % 1.0;
-            let nx = hx + side * (15.0 + k as f32 * 6.0) + (now * 2.8 + k as f32 * 1.7).sin() * 2.2;
-            let ny = head_cy - 10.0 - phase * 13.0;
+            let nx = cx + 24.0 + k as f32 * 4.0 + (now * 2.8 + k as f32 * 1.7).sin() * 1.8;
+            let ny = cy - 16.0 - phase * 14.0;
             let alpha = ((1.0 - phase) * 0.95 + 0.05).clamp(0.0, 1.0);
-            let col = mix(AMBER, ORANGE, 0.5).gamma_multiply(alpha);
-            let r = 1.75;
-            let hx0 = nx;
-            painter.circle_filled(Pos2::new(hx0, ny), r, col);
-            painter.line_segment(
-                [Pos2::new(hx0 + r * 0.85, ny), Pos2::new(hx0 + r * 0.85, ny - 7.2)],
-                Stroke::new(1.35, col),
-            );
-            painter.line_segment(
-                [Pos2::new(hx0 + r * 0.85, ny - 7.2), Pos2::new(hx0 + r * 0.85 + 3.2, ny - 5.1)],
-                Stroke::new(1.35, col),
+            draw_music_note(painter, Pos2::new(nx, ny), 1.55, mix(AMBER, ORANGE, 0.5).gamma_multiply(alpha));
+        }
+    } else {
+        // occasional soft twinkle near her cat ear
+        let tw = ((now * 0.55) % 1.0 + 1.0) % 1.0;
+        if tw < 0.26 {
+            let alpha = (tw / 0.26).sin().powi(2);
+            draw_star4(
+                painter,
+                Pos2::new(cx + 24.0, cy - 22.0),
+                1.3 + 1.5 * alpha,
+                Color32::from_rgb(255, 224, 160).gamma_multiply(alpha * 0.85),
             );
         }
     }

@@ -21,7 +21,7 @@ Notes:
 - `voice` selects a Kokoro speaker id (e.g. "zf_001", "zm_009"); ignored by CosyVoice2.
   Kokoro's native speed predictor applies `speed` directly; no WSOLA needed.
 - `ref_wav` (CosyVoice2 only) enables zero-shot voice cloning from a user reference clip
-  (wav/flac/ogg, >=16 kHz, <=30 s). With `ref_text` the speaker embedding is cached via
+  (wav/flac/ogg/mp3, >=16 kHz, <=30 s). With `ref_text` the speaker embedding is cached via
   add_zero_shot_spk; without it cross-lingual mode is used. `style` is ignored when cloning.
 - Long text is split into sentence-sized chunks and synthesized one chunk after another, streaming
   every audio chunk immediately, so playback starts after the first short sentence and long
@@ -353,7 +353,7 @@ def main():
             ref_errors[path] = f"参考音频不可用：{e}"
             raise RuntimeError(ref_errors[path]) from None
         except Exception as e:  # noqa: BLE001
-            ref_errors[path] = f"参考音频需为 wav / flac / ogg 格式且可读取：{e}"
+            ref_errors[path] = f"参考音频需为 wav / flac / ogg / mp3 格式且可读取：{e}"
             raise RuntimeError(ref_errors[path]) from None
 
     def resolve_kokoro_voice(voice_id):
