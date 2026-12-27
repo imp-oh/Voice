@@ -195,9 +195,9 @@ mod imp {
         BringWindowToTop, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
         GetWindowRect, SetForegroundWindow,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, MsgWaitForMultipleObjects,
-        PeekMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, MSG, PM_REMOVE, QS_ALLINPUT,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_HOTKEY, WS_EX_APPWINDOW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        PeekMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MSG,
+        PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, WM_HOTKEY, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -260,6 +260,20 @@ mod imp {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
             true
+        }
+    }
+
+    /// Bring a non-topmost floating window to the front of the normal z-order when the user
+    /// clicks it, without activating it or stealing keyboard focus from the foreground app.
+    /// A single HWND_TOP is ignored while another app is foreground; the classic
+    /// TOPMOST → NOTOPMOST hop reliably lifts it above normal windows and leaves it unpinned.
+    pub fn raise_without_focus(hwnd: isize) -> bool {
+        unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let h = hwnd as HWND;
+            let top = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            let normal = SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            top != 0 && normal != 0
         }
     }
 
@@ -658,6 +672,10 @@ mod imp {
     ) {
     }
 
+    pub fn raise_without_focus(_hwnd: isize) -> bool {
+        false
+    }
+
     pub fn make_no_activate(_title: &str, _keep_on_top: bool) -> Result<isize, String> {
         Err("仅 Windows 支持无焦点置顶胶囊条样式".into())
     }
@@ -721,8 +739,9 @@ mod imp {
 
 pub use imp::{
     clipboard_seq, cursor_pos, ensure_no_activate, focus_window, foreground_window, get_clipboard_text,
-    inject_text, make_no_activate, move_window, restore_foreground, send_copy_shortcut, set_clipboard_text,
-    set_pill_region, spawn_hotkey_controller, wait_hotkey_released, window_pos,
+    inject_text, make_no_activate, move_window, raise_without_focus, restore_foreground,
+    send_copy_shortcut, set_clipboard_text, set_pill_region, spawn_hotkey_controller,
+    wait_hotkey_released, window_pos,
 };
 
 #[cfg(test)]

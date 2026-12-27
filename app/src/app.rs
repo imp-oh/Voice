@@ -2637,7 +2637,7 @@ impl VoiceApp {
                             |ui| {
                                 ui.add_space(2.0);
                                 ui.label(
-                                    RichText::new("关闭后窗口可被其他应用遮挡；重新打开开关即可恢复置顶。")
+                                    RichText::new("关闭后按普通窗口层级显示，点击可见部分自动置前；重新打开即可恢复始终置顶。")
                                         .size(11.0)
                                         .color(SF_TERTIARY),
                                 );
@@ -3700,6 +3700,13 @@ impl eframe::App for VoiceApp {
                         if self.always_on_top { "TOOLWINDOW" } else { "APPWINDOW" },
                         self.frames
                     ));
+                }
+            }
+            // Not pinned: a normal window rises above other apps when clicked, without taking
+            // keyboard focus (keep NOACTIVATE so dictation/injection still targets the text app).
+            if !self.always_on_top && ctx.input(|i| i.pointer.any_pressed()) {
+                if win::raise_without_focus(h) {
+                    self.log_app("raised to front on click (non-topmost)");
                 }
             }
         }
