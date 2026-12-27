@@ -120,6 +120,13 @@ fn ensure_bundled_assets(root: &Path) -> Vec<String> {
             warnings.push(format!("释放内置脚本失败 {}：{e}", path.display()));
         }
     }
+    // Always keep the model folder next to the exe so users can manage downloaded models there.
+    let models_dir = root.join("models");
+    if !models_dir.is_dir() {
+        if let Err(e) = std::fs::create_dir_all(&models_dir) {
+            warnings.push(format!("创建模型目录失败 {}：{e}", models_dir.display()));
+        }
+    }
     warnings
 }
 

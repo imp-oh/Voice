@@ -54,13 +54,14 @@ dist/VoiceStudio/
   asr/asr_worker.py     ← Python 边车
   asr/tts_worker.py     ← 朗读边车
   scripts/              ← 模型下载器、便携环境安装脚本、启动脚本
+  models/               ← 首次启动自动创建（与 exe 同级）；每个模型一个子文件夹
   README.md / LICENSE
 ```
 
 **复制到另一台电脑（无需安装 Python）**：把整个 `VoiceStudio` 文件夹（或 `VoiceStudio-win64.zip` 解压后的文件夹）复制过去，双击 `Start.bat` 即可；**只复制单个 `voice-studio.exe` 到任意目录（例如 `D:\AI\x\`）也可以**——首次启动会自动把内置的 `asr/asr_worker.py`、`asr/tts_worker.py`、`scripts/model_download.py`、`scripts/bootstrap_env.ps1`、`setup*.ps1` 与启动脚本释放到 exe 同级目录，并把该目录作为根目录（与当前工作目录无关）。所有脚本和下载路径都以 exe / 脚本所在目录解析，不依赖 `./` 或当前工作目录，也不要求目标电脑预装 Python。
 
 1. 打开齿轮 →「模型」→「运行环境」若显示「未安装（需 Python）」，点「**一键安装**」：自动把便携 Python 下载到 `runtime/python/` 并装好模型下载依赖（不用先装 Python）。
-2. 点对应模型右侧「下载」，完成后点「使用」即可。模型下载到 exe 同级 `models/` 目录，无需手动放路径。
+2. 首次启动会自动在 exe 同级创建 `models/` 目录；点对应模型右侧「下载」，完成后点「使用」即可。模型统一下载到 `models/<模型名>/`（Qwen3-ASR-1.7B、Qwen3-ASR-0.6B、CosyVoice2-0.5B、Kokoro-82M-v1.1-zh…），直接打开该文件夹就能管理/备份/替换模型，无需手动记路径。
 3. 想在本机直接听写，再点「**安装听写**」（或在 VoiceStudio 目录运行 `scripts\setup.ps1`，脚本同样会自动获取便携 Python）；想用语音播报再运行 `scripts\setup-tts.ps1`（朗读环境需要 Git 与 NVIDIA 显卡）。
 
 - 边车 Python 查找顺序：`VOICE_STUDIO_PYTHON` / `VOICE_STUDIO_TTS_PYTHON` 环境变量 → 项目根 `.venv`（朗读为 `.venv-tts`）→ 便携运行时 `runtime/python/python.exe` → PATH 里的 `python`。
@@ -193,7 +194,7 @@ cargo run -- --probe-wav ..\asr\samples\asr_zh.wav --capture-out out.wav
 - interim 为“对当前整句反复重解码”的结果，短句或吞字时可能抖动，定稿以 final 为准。
 - 默认 `cuda:0`；纯 CPU 机器暂未在 GUI 中提供 device 切换。
 - 蓝牙免提耳麦偶尔出现瞬时 buffer underrun，仅记日志一次，不弹提示。
-- 模型不随仓库/压缩包分发，但 Python 环境无需用户预装：应用「模型 → 运行环境」提供「一键安装」（便携 Python + 下载依赖）与「安装听写」（再加 qwen-asr/CUDA PyTorch），`scripts/setup.ps1` 也会在无系统 Python 时自动使用便携运行时；模型在应用「模型」Tab 内一键下载（也支持 ModelScope/HuggingFace/自定义地址）。打包版以 exe 所在目录为根，一切脚本与模型均从该目录解析，模型统一下载到 exe 同级 `models/`（仓库开发时 `models/` 经由链接指向 `dist/VoiceStudio/models/`）；zip 不包含模型与运行时。
+- 模型不随仓库/压缩包分发，但 Python 环境无需用户预装：应用「模型 → 运行环境」提供「一键安装」（便携 Python + 下载依赖）与「安装听写」（再加 qwen-asr/CUDA PyTorch），`scripts/setup.ps1` 也会在无系统 Python 时自动使用便携运行时；模型在应用「模型」Tab 内一键下载（也支持 ModelScope/HuggingFace/自定义地址）。打包版以 exe 所在目录为根，首次启动即在 exe 同级自动创建 `models/`，一切脚本与模型均从该目录解析，模型统一下载到 `models/<模型名>/`（仓库开发时 `models/` 经由链接指向 `dist/VoiceStudio/models/`）；zip 不包含模型与运行时。
 - 部分网络无法直连 `huggingface.co`，下载器会自动回退到 `hf-mirror.com`；若两者都不可用请改用 ModelScope 源。
 - Kokoro 不支持 CosyVoice2 的自然语言风格指令与参考音频克隆（只能选发音人）；Kokoro 的英文发音依赖 espeak-ng 回退，中英混读质量不如纯中文。
 - 参考音频克隆支持 soundfile 可解码的 **wav / flac / ogg / mp3**（`soundfile 0.14 + libsndfile 1.2.2` 已实测可直接读 24 kHz MP3；m4a/aac 仍不支持，如需可先用 ffmpeg 转 wav/mp3），需 ≥16 kHz、≤30 秒；参考音频很短或没有对应文字时相似度会下降，建议 6–20 秒清晰单人语音并填写参考文字。参考音频首次使用会先提取特征（约数秒）然后缓存。
