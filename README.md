@@ -37,7 +37,7 @@
   - 朗读条的语速改为单行紧凑下拉，不再占满一整行：与「暂停朗读 / 继续朗读 / 从头重读 / 关闭」同一行、位于按钮左侧；选中后立即改变当前播放倍率（不重播），暂停中也可以先改倍率再继续。
   - 参考音频支持 **wav / flac / ogg / mp3**（soundfile 0.14 + libsndfile 1.2.2 已内置 MP3 解码；mp3 无需 ffmpeg）。
   - **快捷键**：开始/停止、预交上屏、朗读选中文字三个热键的开关与按键录制字段。
-  - **模型**：应用内模型管理器。**下载源**可在 **ModelScope / HuggingFace** 间切换（HuggingFace 直连不可达时自动改用 `hf-mirror.com`）；**运行环境**行会检测模型下载器使用的 Python，未找到时显示「未安装（需 Python）」——点「**一键安装**」自动下载官方便携 Python 3.12.8 到 exe 同级 `runtime/python/` 并安装 `requests` / `huggingface_hub` / `modelscope`（**无需电脑预装 Python、无需管理员权限**，约 15–60 秒）；点「**安装听写**」会在同一便携 Python 中继续安装本地听写依赖 `qwen-asr`（检测到 NVIDIA 显卡时自动安装 CUDA 11.8 版 PyTorch 2.7.0，约 2–3 GB，需几分钟），日志在 `logs/env-install.log`。安装就绪后即可一键下载 ASR 模型（Qwen3-ASR-1.7B · 4.4 GB / Qwen3-ASR-0.6B · 1.9 GB，下载完成后点「使用」即可切换识别模型并自动重启边车）；一键下载 TTS 模型（CosyVoice2-0.5B 或 Kokoro-82M，含中文发音人）；「自定义地址」支持粘贴 ModelScope/HuggingFace 模型页链接、`owner/name` 仓库名，或直接填 zip / 单文件直链；所有模型统一落到 exe 同级 `models/` 目录，界面显示实时大小/阶段/耗时与错误信息，日志在 `logs/download.log`。
+  - **模型**：应用内模型管理器。**下载源**可在 **ModelScope / HuggingFace** 间切换（HuggingFace 直连不可达时自动改用 `hf-mirror.com`）；**运行环境**行会检测模型下载器使用的 Python，未找到时显示「未安装（需 Python）」——点「**一键安装**」自动下载官方便携 Python 3.12.8 到 exe 同级 `runtime/python/` 并安装 `requests` / `huggingface_hub` / `modelscope`（**无需电脑预装 Python、无需管理员权限**，约 15–60 秒）；点「**安装听写**」会在同一便携 Python 中继续安装本地听写依赖 `qwen-asr`（检测到 NVIDIA 显卡时自动安装 CUDA 11.8 版 PyTorch 2.7.0，约 2–3 GB，需几分钟）；点「**安装朗读**」会安装 Kokoro 朗读依赖（`kokoro` / `misaki` / `spacy` / 中文文本前端 / espeak-ng，检测到 NVIDIA 显卡时同样复用或安装 CUDA 版 PyTorch，已装听写环境时只需约几十秒到一两分钟），之后下载 Kokoro-82M 并点「使用」，按朗读热键即可直接朗读；日志在 `logs/env-install.log`。安装就绪后即可一键下载 ASR 模型（Qwen3-ASR-1.7B · 4.4 GB / Qwen3-ASR-0.6B · 1.9 GB，下载完成后点「使用」即可切换识别模型并自动重启边车）；一键下载 TTS 模型（CosyVoice2-0.5B 或 Kokoro-82M，含中文发音人）；「自定义地址」支持粘贴 ModelScope/HuggingFace 模型页链接、`owner/name` 仓库名，或直接填 zip / 单文件直链；所有模型统一落到 exe 同级 `models/` 目录，界面显示实时大小/阶段/耗时与错误信息，日志在 `logs/download.log`。
   - 底部状态与「退出应用」。
 - **v1.0 胶囊与图标**：`icon.svg` 渲染的多尺寸 `icon.ico` 已嵌入 exe，窗口图标同步显示。
 - **离线 & 本地**：模型权重在本地（默认 `models/Qwen3-ASR-1.7B`），不上传任何音频。
@@ -62,17 +62,18 @@ dist/VoiceStudio/
 
 1. 打开齿轮 →「模型」→「运行环境」若显示「未安装（需 Python）」，点「**一键安装**」：自动把便携 Python 下载到 `runtime/python/` 并装好模型下载依赖（不用先装 Python）。
 2. 首次启动会自动在 exe 同级创建 `models/` 目录；点对应模型右侧「下载」，完成后点「使用」即可。模型统一下载到 `models/<模型名>/`（Qwen3-ASR-1.7B、Qwen3-ASR-0.6B、CosyVoice2-0.5B、Kokoro-82M-v1.1-zh…），直接打开该文件夹就能管理/备份/替换模型，无需手动记路径。
-3. 想在本机直接听写，再点「**安装听写**」（或在 VoiceStudio 目录运行 `scripts\setup.ps1`，脚本同样会自动获取便携 Python）；想用语音播报再运行 `scripts\setup-tts.ps1`（朗读环境需要 Git 与 NVIDIA 显卡）。
+3. 想在本机直接听写，再点「**安装听写**」（或在 VoiceStudio 目录运行 `scripts\setup.ps1`，脚本同样会自动获取便携 Python）。
+4. 想用语音播报（Kokoro-82M，推荐，仅 327 MB）：下载 Kokoro 模型后点「使用」之前，先在「运行环境」点「**安装朗读**」安装 Kokoro 依赖；装好后按 `Ctrl+Alt+R` 即可朗读选中文字。CosyVoice2 语音克隆所需完整运行时（含 CosyVoice 源码）请运行 `scripts\setup-tts.ps1`（需要 Git 与 NVIDIA 显卡）。
 
 - 边车 Python 查找顺序：`VOICE_STUDIO_PYTHON` / `VOICE_STUDIO_TTS_PYTHON` 环境变量 → 项目根 `.venv`（朗读为 `.venv-tts`）→ 便携运行时 `runtime/python/python.exe` → PATH 里的 `python`。
-- 便携环境由 `scripts/bootstrap_env.ps1` 安装：默认 `-Component download`（仅下载依赖），`-Component asr`（加装 `qwen-asr` + CUDA PyTorch），`-Component all`；从 NuGet 官方源下载 Python 3.12.8（含 pip/venv），失败自动尝试备用源，pip 安装失败自动切换 PyPI 镜像。
+- 便携环境由 `scripts/bootstrap_env.ps1` 安装：默认 `-Component download`（仅下载依赖），`-Component asr`（加装 `qwen-asr` + CUDA PyTorch），`-Component tts`（加装 Kokoro 朗读依赖），`-Component all`（下载 + 听写 + Kokoro 朗读）；从 NuGet 官方源下载 Python 3.12.8（含 pip/venv），失败自动尝试备用源，pip 安装失败自动切换 PyPI 镜像。
 - 压缩包：`dist/VoiceStudio-win64.zip`（不含模型与 Python 运行时；首次使用时由应用内按钮安装便携运行时，或直接复制开发机的 `.venv`/`runtime` 目录）。
 
 ### 源码运行
 
 ```powershell
 # 1) 模型下载与 Python 边车环境二选一：
-#    A. 启动应用后在 设置 →「模型」点「一键安装」/「安装听写」，再用界面按钮下载模型（无需预装 Python）
+#    A. 启动应用后在 设置 →「模型」点「一键安装」/「安装听写」/「安装朗读」，再用界面按钮下载模型（无需预装 Python）
 #    B. 命令行一次装好（脚本自动用系统/便携 Python；模型也可之后在应用内下载）
 scripts\setup.ps1 -WithReadAloud
 
@@ -116,7 +117,8 @@ scripts\setup-tts.ps1            # -SkipModel 只装依赖不下载模型
 ```powershell
 scripts\bootstrap_env.ps1                      # 便携 Python + requests/huggingface_hub/modelscope
 scripts\bootstrap_env.ps1 -Component asr       # 再加 qwen-asr 与 CUDA PyTorch（有 NVIDIA 显卡时）
-scripts\bootstrap_env.ps1 -Component all
+scripts\bootstrap_env.ps1 -Component tts       # 再加 Kokoro 朗读依赖（kokoro/misaki/spacy/中文前端）
+scripts\bootstrap_env.ps1 -Component all       # 下载 + 听写 + Kokoro 朗读全部
 ```
 
 要点（脚本已处理）：
@@ -194,12 +196,12 @@ cargo run -- --probe-wav ..\asr\samples\asr_zh.wav --capture-out out.wav
 - interim 为“对当前整句反复重解码”的结果，短句或吞字时可能抖动，定稿以 final 为准。
 - 默认 `cuda:0`；纯 CPU 机器暂未在 GUI 中提供 device 切换。
 - 蓝牙免提耳麦偶尔出现瞬时 buffer underrun，仅记日志一次，不弹提示。
-- 模型不随仓库/压缩包分发，但 Python 环境无需用户预装：应用「模型 → 运行环境」提供「一键安装」（便携 Python + 下载依赖）与「安装听写」（再加 qwen-asr/CUDA PyTorch），`scripts/setup.ps1` 也会在无系统 Python 时自动使用便携运行时；模型在应用「模型」Tab 内一键下载（也支持 ModelScope/HuggingFace/自定义地址）。打包版以 exe 所在目录为根，首次启动即在 exe 同级自动创建 `models/`，一切脚本与模型均从该目录解析，模型统一下载到 `models/<模型名>/`（仓库开发时 `models/` 经由链接指向 `dist/VoiceStudio/models/`）；zip 不包含模型与运行时。
+- 模型不随仓库/压缩包分发，但 Python 环境无需用户预装：应用「模型 → 运行环境」提供「一键安装」（便携 Python + 下载依赖）、「安装听写」（再加 qwen-asr/CUDA PyTorch）与「安装朗读」（再加 Kokoro 朗读依赖），`scripts/setup.ps1` 也会在无系统 Python 时自动使用便携运行时；模型在应用「模型」Tab 内一键下载（也支持 ModelScope/HuggingFace/自定义地址）。打包版以 exe 所在目录为根，首次启动即在 exe 同级自动创建 `models/`，一切脚本与模型均从该目录解析，模型统一下载到 `models/<模型名>/`（仓库开发时 `models/` 经由链接指向 `dist/VoiceStudio/models/`）；zip 不包含模型与运行时。
 - 部分网络无法直连 `huggingface.co`，下载器会自动回退到 `hf-mirror.com`；若两者都不可用请改用 ModelScope 源。
 - Kokoro 不支持 CosyVoice2 的自然语言风格指令与参考音频克隆（只能选发音人）；Kokoro 的英文发音依赖 espeak-ng 回退，中英混读质量不如纯中文。
 - 参考音频克隆支持 soundfile 可解码的 **wav / flac / ogg / mp3**（`soundfile 0.14 + libsndfile 1.2.2` 已实测可直接读 24 kHz MP3；m4a/aac 仍不支持，如需可先用 ffmpeg 转 wav/mp3），需 ≥16 kHz、≤30 秒；参考音频很短或没有对应文字时相似度会下降，建议 6–20 秒清晰单人语音并填写参考文字。参考音频首次使用会先提取特征（约数秒）然后缓存。
 - 日系动漫声线用参考音频克隆只能迁移音色/部分说话气质，CosyVoice2 以中英文训练为主，日语发音和夸张动漫演技有限；想要更纯正日语萌音需要额外接入日语模型（如 Kokoro-82M 日语声库或 CosyVoice3）。
-- 安装 Kokoro 依赖时会向 `.venv-tts` 安装 spacy 等纯 Python 包（`kokoro`/`misaki` 用 `--no-deps` 安装，避免触动 torch/transformers）。
+- 安装 Kokoro 依赖时（应用内「安装朗读」或 `bootstrap_env.ps1 -Component tts`）会向便携 `runtime/python`（或 `setup-tts.ps1` 的 `.venv-tts`）安装 `kokoro==0.9.4` / `misaki==0.9.4`（用 `--no-deps` 安装，避免改动 torch/transformers）以及 `spacy`、`cn2an`、`jieba`、`pypinyin`、`pypinyin-dict`、`ordered-set`、`num2words`、`loguru`、`addict`、`espeakng-loader`、`phonemizer-fork` 等纯 Python 包；装好后朗读边车会自动重启并用新的 Python 加载 Kokoro 模型。
 - 朗读抓取选中文本依赖前台应用支持 Ctrl+C 复制（常见文本框/浏览器/编辑器均支持）；抓不到时自动回退朗读当前剪贴板文本。
 - 朗读首段仍需等待约 2–3 秒（CosyVoice2 流式合成固有延迟）再接 1.5 秒预缓冲（若首段合成已超过 1.5 秒则直接缓存就绪后出声，最长多等约 1–2 秒）；长文本按句切片后边合成并播，播放端有低水位暂停/恢复机制避免欠载爆音或随机断音，但 CosyVoice2 长文在 >1.2× 倍率下合成速度可能跟不上播放，仍会出现可感知的短暂等待（等待缓存回充）；播放倍率通过线性重采样实现，0.5×/1.5× 等极端档位音高会随倍率升降（不做音高校正）；Kokoro 合成远快于播放，无此问题。
 - 音色预设/自定义属于 CosyVoice2 instruct2 自然语言风格控制，不是固定声库，同一描述每次音色可能有细微浮动；自定义描述为空时自动回退默认音色。

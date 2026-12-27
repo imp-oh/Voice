@@ -764,7 +764,15 @@ impl VoiceApp {
                     WorkerState::Failed(e) => {
                         self.log_app(&format!("tts worker failed error={e:?}"));
                         self.tts_status = Status::Failed(e.clone());
-                        self.set_banner(format!("语音播报模型加载失败：{e}"));
+                        let hint = if e.contains("No module named") {
+                            match self.tts_engine {
+                                TtsEngine::Kokoro => "；请到 设置 →「模型」→「运行环境」点「安装朗读」",
+                                TtsEngine::CosyVoice2 => "；CosyVoice2 请运行 scripts\\setup-tts.ps1 安装朗读运行时",
+                            }
+                        } else {
+                            ""
+                        };
+                        self.set_banner(format!("语音播报模型加载失败：{e}{hint}"));
                         if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused) {
                             self.speak_state = SpeakState::Stopped;
                         }
@@ -922,13 +930,23 @@ impl VoiceApp {
                             self.apply_model_dir(self.model_dir.clone());
                         }
                     }
+                    let tts_component = matches!(self.env_component, "tts" | "all");
+                    if tts_component || !self.settings.tts.python.is_file() {
+                        self.settings.tts.python = p.clone();
+                    }
+                    if tts_component
+                        && (self.tts_started || matches!(self.tts_status, Status::Failed(_) | Status::Exited(_)))
+                    {
+                        self.request_tts_backend_restart("tts runtime installed");
+                    }
                     self.settings.runtime_python = p;
                 }
                 let secs = self.env_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-                let done_msg = if self.env_component == "asr" {
-                    "听写运行环境已就绪"
-                } else {
-                    "运行环境已就绪，现在可以下载模型"
+                let done_msg = match self.env_component {
+                    "asr" => "听写运行环境已就绪",
+                    "tts" => "Kokoro 朗读环境已就绪，再按朗读热键即可试听",
+                    "all" => "听写与朗读运行环境已就绪",
+                    _ => "运行环境已就绪，现在可以下载模型",
                 };
                 self.log_app(&format!(
                     "env install done component={} python={} elapsed_s={secs:.1}",
@@ -1572,7 +1590,13 @@ impl VoiceApp {
         }
         self.env_running = true;
         self.env_component = component;
-        self.env_stage = if component == "asr" { "准备安装听写环境…".to_string() } else { "准备安装下载环境…".to_string() };
+        self.env_stage = match component {
+            "asr" => "准备安装听写环境…",
+            "tts" => "准备安装 Kokoro 朗读依赖…",
+            "all" => "准备安装听写与朗读环境…",
+            _ => "准备安装下载环境…",
+        }
+        .to_string();
         self.env_started = Some(Instant::now());
         self.env_error = None;
         self.env_done = None;
@@ -3001,6 +3025,21 @@ impl VoiceApp {
                             {
                                 start_env_install = Some("asr");
                             }
+                            ui.add_space(4.0);
+                            let tts_label = if self.env_running && self.env_component == "tts" {
+                                "安装中…"
+                            } else {
+                                "安装朗读"
+                            };
+                            if ui
+                                .add_enabled(!busy, apple_button(tts_label, false))
+                                .on_hover_text(
+                                    "安装 Kokoro 朗读依赖（kokoro / misaki / spacy / 中文文本前端等；检测到 NVIDIA 显卡时安装 CUDA 版 PyTorch，未装听写环境时会一并安装）",
+                                )
+                                .clicked()
+                            {
+                                start_env_install = Some("tts");
+                            }
                             ui.add_space(6.0);
                             let (env_text, env_color, env_tip) = if self.env_running {
                                 (
@@ -3165,7 +3204,12 @@ impl VoiceApp {
                             );
                         } else if self.env_running {
                             let secs = self.env_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                            let env_name = if self.env_component == "asr" { "听写环境" } else { "运行环境" };
+                            let env_name = match self.env_component {
+                                "asr" => "听写环境",
+                                "tts" => "朗读环境",
+                                "all" => "听写与朗读环境",
+                                _ => "运行环境",
+                            };
                             ui.label(
                                 RichText::new(format!("安装{env_name}：{} · {}s", self.env_stage, secs))
                                     .size(11.0)
