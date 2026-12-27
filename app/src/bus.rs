@@ -87,6 +87,12 @@ pub enum UiEvent {
     HotkeyStatus { kind: HotkeyKind, ok: bool, label: String, detail: String },
     /// Folder picker returned for the model directory (None = cancelled).
     ModelDirPicked(Option<String>),
+    /// Folder picker returned for a TTS model directory (engine = "cosyvoice2"/"kokoro").
+    TtsDirPicked { engine: String, path: Option<String> },
+    // ---- model downloader ----
+    DownloadProgress { bytes: u64, files: u64, total: u64, stage: String },
+    DownloadDone { target: String },
+    DownloadError { error: String },
     // ---- speech (TTS) sidecar + playback ----
     TtsWorker { gen: u64, state: WorkerState },
     TtsChunk { id: u64, sample_rate: u32, samples: Vec<f32> },

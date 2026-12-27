@@ -38,6 +38,7 @@ struct Cli {
     app_log: Option<PathBuf>,
     no_inject: bool,
     tts_model: Option<PathBuf>,
+    tts_engine: Option<String>,
 }
 
 fn parse_cli(args: Vec<String>) -> Cli {
@@ -73,6 +74,7 @@ fn parse_cli(args: Vec<String>) -> Cli {
             "--app-log" => cli.app_log = take_value(&args, &mut i).map(PathBuf::from),
             "--no-inject" => cli.no_inject = true,
             "--tts-model" => cli.tts_model = take_value(&args, &mut i).map(PathBuf::from),
+            "--tts-engine" => cli.tts_engine = take_value(&args, &mut i),
             other => eprintln!("[voice-studio] 忽略未知参数：{other}"),
         }
         i += 1;
@@ -87,13 +89,14 @@ fn find_project_root() -> Option<PathBuf> {
             candidates.push(PathBuf::from(env_root));
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for a in cwd.ancestors() {
+    // exe location wins over cwd so a packaged app always uses <exe dir>/models as sibling
+    if let Ok(exe) = std::env::current_exe() {
+        for a in exe.ancestors() {
             candidates.push(a.to_path_buf());
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for a in exe.ancestors() {
+    if let Ok(cwd) = std::env::current_dir() {
+        for a in cwd.ancestors() {
             candidates.push(a.to_path_buf());
         }
     }
@@ -331,29 +334,48 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
     // Model directory precedence: --model, then the folder saved from the settings panel,
     // then the bundled default <project>/models/Qwen3-ASR-1.7B.
     let config_file = root.join(".voice-studio.json");
-    let saved_model = std::fs::read_to_string(&config_file)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("model_dir").and_then(|m| m.as_str()).map(PathBuf::from))
-        .filter(|p| p.join("config.json").is_file());
-    let model_dir = cli
-        .model
-        .or(saved_model)
-        .unwrap_or_else(|| root.join("models").join("Qwen3-ASR-1.7B"));
-    // CosyVoice2 read-aloud model directory: --tts-model, saved config key, then the default.
-    let saved_tts_model = std::fs::read_to_string(&config_file)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("tts_model_dir").and_then(|m| m.as_str()).map(PathBuf::from))
-        .filter(|p| p.join("cosyvoice2.yaml").is_file());
-    let tts_model_dir = cli
-        .tts_model
-        .or(saved_tts_model)
-        .unwrap_or_else(|| root.join("models").join("CosyVoice2-0.5B"));
     let cfg_val: serde_json::Value = std::fs::read_to_string(&config_file)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .unwrap_or(serde_json::Value::Null);
+    let saved_model = cfg_val
+        .get("model_dir")
+        .and_then(|m| m.as_str())
+        .map(PathBuf::from)
+        .filter(|p| app::asr_model_ready(p));
+    let model_dir = cli
+        .model
+        .or(saved_model)
+        .unwrap_or_else(|| root.join("models").join("Qwen3-ASR-1.7B"));
+    let models_dir = root.join("models");
+
+    // TTS engine + per-engine model directories.
+    let default_tts_engine = cli
+        .tts_engine
+        .clone()
+        .or_else(|| cfg_val.get("tts_engine").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .filter(|s| s == "cosyvoice2" || s == "kokoro")
+        .unwrap_or_else(|| "cosyvoice2".to_string());
+    let saved_tts_model = cfg_val
+        .get("tts_model_dir")
+        .and_then(|m| m.as_str())
+        .map(PathBuf::from)
+        .filter(|p| p.join("cosyvoice2.yaml").is_file());
+    let saved_kokoro_dir = cfg_val
+        .get("kokoro_model_dir")
+        .and_then(|m| m.as_str())
+        .map(PathBuf::from)
+        .filter(|p| p.join("config.json").is_file());
+    let mut cosyvoice_dir = saved_tts_model.unwrap_or_else(|| models_dir.join("CosyVoice2-0.5B"));
+    let mut kokoro_dir = saved_kokoro_dir.unwrap_or_else(|| models_dir.join("Kokoro-82M-v1.1-zh"));
+    if let Some(m) = cli.tts_model.clone() {
+        if default_tts_engine == "kokoro" {
+            kokoro_dir = m;
+        } else {
+            cosyvoice_dir = m;
+        }
+    }
+    let tts_model_dir = if default_tts_engine == "kokoro" { kokoro_dir.clone() } else { cosyvoice_dir.clone() };
     let default_speak_speed = cfg_val
         .get("speak_speed")
         .and_then(|v| v.as_f64())
@@ -362,10 +384,18 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         .clamp(0.5, 1.5);
     let default_speak_voice_idx = cfg_val.get("speak_voice_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let default_speak_custom = cfg_val.get("speak_custom").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let default_kokoro_voice_idx = cfg_val.get("kokoro_voice_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let default_download_source = cfg_val
+        .get("download_source")
+        .and_then(|v| v.as_str())
+        .filter(|s| *s == "modelscope" || *s == "huggingface")
+        .unwrap_or("modelscope")
+        .to_string();
     let cosyvoice_root = root.join("tts").join("CosyVoice");
     let tts_cfg = TtsConfig {
         python: resolve_tts_python(&root),
         script: root.join("asr").join("tts_worker.py"),
+        engine: default_tts_engine.clone(),
         model_dir: tts_model_dir,
         cosyvoice_root: Some(cosyvoice_root.clone()),
         log_path: Some(root.join("logs").join("tts-worker.log")),
@@ -386,6 +416,15 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         default_speak_speed,
         default_speak_voice_idx,
         default_speak_custom,
+        default_tts_engine,
+        default_kokoro_voice_idx,
+        default_cosyvoice_dir: cosyvoice_dir,
+        default_kokoro_dir: kokoro_dir,
+        default_download_source,
+        models_dir,
+        download_script: root.join("scripts").join("model_download.py"),
+        download_python: python.clone(),
+        download_log: Some(root.join("logs").join("download.log")),
         worker: WorkerConfig {
             python,
             script: root.join("asr").join("asr_worker.py"),

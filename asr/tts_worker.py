@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
-"""CosyVoice2 streaming TTS sidecar (stdio JSON lines, UTF-8).
+"""Streaming TTS sidecar (stdio JSON lines, UTF-8) with pluggable engines.
+
+Engines (`--engine`):
+  - cosyvoice2 (default): CosyVoice2-0.5B, style instruction + WSOLA speed
+  - kokoro: Kokoro-82M-v1.1-zh, tiny/fast Chinese+English, speaker voices + native speed
 
 Protocol (one JSON object per line):
-  -> {"type":"tts","id":1,"text":"...","speed":1.0,"style":""}
+  -> {"type":"tts","id":1,"text":"...","speed":1.0,"style":"","voice":""}
      {"type":"cancel"}            cancel the utterance currently being synthesized
      {"type":"ping"} / {"type":"quit"}
   <- {"type":"ready","model":"...","device":"cuda:0","load_s":3.2,"sample_rate":24000}
@@ -14,6 +18,8 @@ Notes:
 - `style` empty -> zero-shot with the bundled reference voice ("default" speaker cache).
 - `style` non-empty -> voice-style instruction (CosyVoice2 instruct2); `<|endofprompt|>` is appended
   automatically. Examples: "用温柔、亲切的年轻女声说这句话。" / "用低沉、沉稳的男声说这句话。"
+- `voice` selects a Kokoro speaker id (e.g. "zf_001", "zm_009"); ignored by CosyVoice2.
+  Kokoro's native speed predictor applies `speed` directly; no WSOLA needed.
 - Long text is split into sentence-sized chunks and synthesized one chunk after another, streaming
   every audio chunk immediately, so playback starts after the first short sentence and long
   articles keep playing while later sentences are still being generated.
@@ -196,25 +202,41 @@ def main():
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--engine", default="cosyvoice2", choices=["cosyvoice2", "kokoro"])
     ap.add_argument("--cosyvoice-root", default=None)
     ap.add_argument("--prompt-wav", default=None)
     ap.add_argument("--prompt-text", default="希望你以后能够做的比我还好呦。")
     ap.add_argument("--fp16", action="store_true")
     args = ap.parse_args()
 
+    engine_name = args.engine
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cv_root = args.cosyvoice_root or os.path.join(root, "tts", "CosyVoice")
-    sys.path.insert(0, cv_root)
-    sys.path.insert(0, os.path.join(cv_root, "third_party", "Matcha-TTS"))
     prompt_wav = args.prompt_wav or os.path.join(cv_root, "asset", "zero_shot_prompt.wav")
+    torch = None
+    engine = None
+    kokoro_pipe = None
+    kokoro_voices_dir = os.path.join(args.model, "voices")
+    sample_rate = 24000
 
-    try:
-        import torch
-        from cosyvoice.cli.cosyvoice import CosyVoice2
-        from cosyvoice.utils.common import set_all_random_seed
-    except Exception as e:  # noqa: BLE001
-        emit({"type": "fatal", "error": f"导入语音播报依赖失败：{e}"})
-        return
+    if engine_name == "cosyvoice2":
+        sys.path.insert(0, cv_root)
+        sys.path.insert(0, os.path.join(cv_root, "third_party", "Matcha-TTS"))
+        prompt_wav = args.prompt_wav or os.path.join(cv_root, "asset", "zero_shot_prompt.wav")
+        try:
+            import torch
+            from cosyvoice.cli.cosyvoice import CosyVoice2
+            from cosyvoice.utils.common import set_all_random_seed
+        except Exception as e:  # noqa: BLE001
+            emit({"type": "fatal", "error": f"导入语音播报依赖失败：{e}"})
+            return
+    else:
+        try:
+            import torch
+            from kokoro import KModel, KPipeline
+        except Exception as e:  # noqa: BLE001
+            emit({"type": "fatal", "error": f"导入 Kokoro 依赖失败：{e}"})
+            return
 
     # ---- request reader thread -------------------------------------------------
     pending = {}
@@ -262,9 +284,35 @@ def main():
     # ---- load model ------------------------------------------------------------
     t0 = time.time()
     try:
-        engine = CosyVoice2(args.model, load_jit=False, load_trt=False, load_vllm=False, fp16=bool(args.fp16))
-        if args.prompt_text:
-            engine.add_zero_shot_spk(args.prompt_text, prompt_wav, "default")
+        if engine_name == "cosyvoice2":
+            engine = CosyVoice2(args.model, load_jit=False, load_trt=False, load_vllm=False, fp16=bool(args.fp16))
+            if args.prompt_text:
+                engine.add_zero_shot_spk(args.prompt_text, prompt_wav, "default")
+            sample_rate = int(engine.sample_rate)
+            device_label = "cuda:0" if torch.cuda.is_available() else "cpu"
+        else:
+            config_path = os.path.join(args.model, "config.json")
+            model_path = os.path.join(args.model, "kokoro-v1_1-zh.pth")
+            if not os.path.isfile(model_path):
+                cands = sorted(f for f in os.listdir(args.model) if f.endswith(".pth"))
+                if not cands:
+                    raise RuntimeError("未找到 Kokoro 权重文件 kokoro-v1_1-zh.pth")
+                model_path = os.path.join(args.model, cands[0])
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            import contextlib
+            # keep stdout clean for the JSON-lines protocol: library banners go to stderr
+            with contextlib.redirect_stdout(sys.stderr):
+                kmodel = KModel(repo_id=args.model, config=config_path, model=model_path).to(device).eval()
+                en_callable = None
+                try:
+                    from misaki import espeak
+                    en_g2p = espeak.EspeakG2P(language="en-us")
+                    en_callable = lambda t: en_g2p(t)[0]  # noqa: E731
+                except Exception:  # noqa: BLE001
+                    en_callable = None
+                kokoro_pipe = KPipeline(lang_code="z", repo_id=args.model, model=kmodel, en_callable=en_callable)
+            sample_rate = 24000
+            device_label = device
     except Exception as e:  # noqa: BLE001
         import traceback
         traceback.print_exc()
@@ -272,11 +320,25 @@ def main():
         return
     emit({
         "type": "ready",
+        "engine": engine_name,
         "model": args.model,
-        "device": "cuda:0" if torch.cuda.is_available() else "cpu",
+        "device": device_label,
         "load_s": round(time.time() - t0, 2),
-        "sample_rate": int(engine.sample_rate),
+        "sample_rate": int(sample_rate),
     })
+
+    def resolve_kokoro_voice(voice_id):
+        name = os.path.basename((voice_id or "").strip() or "zf_001")
+        if not name.endswith(".pt"):
+            name += ".pt"
+        path = os.path.join(kokoro_voices_dir, name)
+        if os.path.isfile(path):
+            return path
+        if os.path.isdir(kokoro_voices_dir):
+            pts = sorted(f for f in os.listdir(kokoro_voices_dir) if f.endswith(".pt"))
+            if pts:
+                return os.path.join(kokoro_voices_dir, pts[0])
+        raise RuntimeError("未找到 Kokoro 发音人文件（voices/*.pt），请重新下载模型")
 
     # ---- job loop --------------------------------------------------------------
     while True:
@@ -295,12 +357,13 @@ def main():
             speed = 1.0
         speed = min(2.0, max(0.5, speed))
         instruct = (req.get("style") or "").strip()
+        voice_id = (req.get("voice") or "").strip()
         mid = int(req.get("id", mid))
         chunks_text = split_text(text)
         if not text or not chunks_text:
             emit({"type": "done", "id": mid, "chunks": 0, "sentences": 0, "elapsed_ms": 0, "audio_s": 0.0})
             continue
-        if instruct and "<|endofprompt|>" not in instruct:
+        if engine_name == "cosyvoice2" and instruct and "<|endofprompt|>" not in instruct:
             instruct = instruct.rstrip() + "<|endofprompt|>"
 
         t1 = time.time()
@@ -308,11 +371,53 @@ def main():
         dur = 0.0
         first_ms = None
         cancelled = False
+
+        def emit_audio(arr):
+            nonlocal n, dur, first_ms
+            if arr.size == 0:
+                return
+            n += 1
+            dur += len(arr) / sample_rate
+            if first_ms is None:
+                first_ms = round((time.time() - t1) * 1000)
+            emit({
+                "type": "audio",
+                "id": mid,
+                "chunk": n,
+                "sample_rate": int(sample_rate),
+                "pcm_f32_b64": base64.b64encode(arr.tobytes()).decode("ascii"),
+            })
+
         for chunk_text in chunks_text:
             with cond:
                 if state["newest"] != mid or state["quit"]:
                     cancelled = True
                     break
+            if engine_name == "kokoro":
+                try:
+                    vpath = resolve_kokoro_voice(voice_id)
+                    for res in kokoro_pipe(chunk_text, voice=vpath, speed=speed):
+                        with cond:
+                            newest = state["newest"]
+                            quit_now = state["quit"]
+                        if newest != mid or quit_now:
+                            cancelled = True
+                            break
+                        audio = res.audio
+                        if audio is None:
+                            continue
+                        arr = audio.detach().cpu().numpy().reshape(-1).astype("float32")
+                        emit_audio(arr)
+                except Exception as e:  # noqa: BLE001
+                    import traceback
+                    traceback.print_exc()
+                    emit({"type": "error", "id": mid, "error": str(e)})
+                    cancelled = True
+                    break
+                if cancelled:
+                    break
+                continue
+
             gen = None
             stretch = StreamStretch(speed) if abs(speed - 1.0) > 0.01 else None
             try:
@@ -345,19 +450,7 @@ def main():
                     arr = wav.detach().cpu().numpy().reshape(-1).astype("float32") if hasattr(wav, "detach") else wav.reshape(-1).astype("float32")
                     if stretch is not None and arr.size:
                         arr = stretch.push(arr)
-                    if arr.size == 0:
-                        continue
-                    n += 1
-                    dur += len(arr) / engine.sample_rate
-                    if first_ms is None:
-                        first_ms = round((time.time() - t1) * 1000)
-                    emit({
-                        "type": "audio",
-                        "id": mid,
-                        "chunk": n,
-                        "sample_rate": int(engine.sample_rate),
-                        "pcm_f32_b64": base64.b64encode(arr.tobytes()).decode("ascii"),
-                    })
+                    emit_audio(arr)
             except Exception as e:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()
@@ -373,17 +466,7 @@ def main():
             if cancelled:
                 break
             if stretch is not None:
-                rest = stretch.flush()
-                if rest.size:
-                    n += 1
-                    dur += len(rest) / engine.sample_rate
-                    emit({
-                        "type": "audio",
-                        "id": mid,
-                        "chunk": n,
-                        "sample_rate": int(engine.sample_rate),
-                        "pcm_f32_b64": base64.b64encode(rest.tobytes()).decode("ascii"),
-                    })
+                emit_audio(stretch.flush())
         if not cancelled:
             emit({
                 "type": "done",

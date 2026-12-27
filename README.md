@@ -21,7 +21,7 @@
 ## 功能
 
 - **悬浮胶囊条**：无边框、透明、始终置顶、不抢焦点、不进任务栏 / Alt+Tab；整条胶囊可拖动，外面没有任何矩形背景（Win32 圆角区域裁剪）。
-- **通话式状态反馈**：聆听时左侧状态块橙色律动（均衡器双竖条 + 柔光脉冲）、橙→黄波形实时跳动；挂断后状态块变为安静的深灰块、波形转灰，红色 ✕ 结束键变为绿色「开始通话」键。
+- **通话式状态反馈**：左上角状态块是动态迷你可视化——待机时五根微光小竖条缓慢起伏，聆听时变成橙色发光块 + 五段墨色均衡器随音量摆动、顶部流光扫过并向外扩散柔光环，朗读时转为琥珀色节奏律动；右侧波形聆听时橙→黄实时跳动，待机时有一道缓慢波光；挂断后恢复安静深灰，红色 ✕ 结束键变为绿色「开始通话」键。
 - **语音听写注入**：定稿（final）通过 `SendInput`（Unicode）逐字输入到当前前台窗口的光标处；interim 只显示在消息面板不注入；默认不加空格、不自动回车（可在设置里开关）。挂断只结束本次聆听，绝不退出应用。
 - **消息面板**：单一圆角卡片，消息为右对齐橙色气泡 + 白字（只显示文字本身），识别中的 interim 带跳动省略号；底部「历史 N 句 / 复制 / 清空」。
 - **全局快捷键（可自行按键录制）**：
@@ -29,11 +29,12 @@
   - 预交上屏：默认 `Ctrl+Alt+Enter`，聆听中随时把当前 interim 文字立刻填入光标处，该句定稿后不再重复注入。
   - 朗读选中文字：默认 `Ctrl+Alt+R`，把当前选中的文字（或剪贴板文本）送去语音播报。
   - 设置里的快捷键字段直接点击后**按键盘录制新组合**（需含 Ctrl 或 Alt，Esc 或点别处取消），立即重新注册。
-- **语音播报（朗读选中文字）**：在任意应用选中文字后按朗读热键（默认 `Ctrl+Alt+R`，设置里可开关/按键录制），自动复制选中文本（用模拟 Ctrl+C 抓取并还原原剪贴板；没选中时回退读剪贴板），胶囊展开「朗读条」显示文本与状态，由本地 **CosyVoice2-0.5B** 边车逐块流式合成、边合成边播放；长文本自动按句切片（中文约 54 字 / 英文约 110 字为上限，优先按句末标点切），首句准备好即开始播放，后续句子在后台继续合成；可随时「停止朗读」或再次按热键打断重读。
-- **设置面板**（Apple 风格分组卡片，深色 + 橙色主题）：顶部 **听写 / 播报 / 快捷键** 三段式 Tab 切换。
+- **语音播报（朗读选中文字）**：在任意应用选中文字后按朗读热键（默认 `Ctrl+Alt+R`，设置里可开关/按键录制），自动复制选中文本（用模拟 Ctrl+C 抓取并还原原剪贴板；没选中时回退读剪贴板），胶囊展开「朗读条」显示文本与状态，由本地语音边车流式合成、边合成边播放；可在「播报」Tab 切换引擎：**CosyVoice2-0.5B**（默认，音色风格指令丰富，首段约 2–3 秒）或轻量 **Kokoro-82M-v1.1-zh**（仅 327 MB，中文 4 女声 + 4 男声发音人，首音约 0.2 秒，适合追求低占用/快响应）。长文本自动按句切片（中文约 54 字 / 英文约 110 字为上限，优先按句末标点切），首句准备好即开始播放，后续句子在后台继续合成；可随时「停止朗读」或再次按热键打断重读。
+- **设置面板**（Apple 风格分组卡片，深色 + 橙色主题）：顶部 **听写 / 播报 / 快捷键 / 模型** 四段式 Tab 切换。
   - **听写**：输入设备选择、模型目录选择（文件夹选择器，选择后立即重启识别进程）、听写模式 / 自动回车 / 句末加空格开关。
-  - **播报**：音色预设（默认 / 温柔女声 / 沉稳男声 / 活泼少女 / 新闻播报）与「自定义」风格输入框（任意自然语言音色描述，如「用俏皮的小女孩语气轻声说这句话。」）、语速滑杆 **0.50×–1.50×**（步进 0.05，通过流式 WSOLA 变速不变调）、语音模型状态与长文本切片说明。这些设置与模型目录一起保存在 `.voice-studio.json`，下次启动自动恢复。
+  - **播报**：**语音引擎**切换（CosyVoice2-0.5B / Kokoro-82M）；CosyVoice2 下可选音色预设（默认 / 温柔女声 / 沉稳男声 / 活泼少女 / 新闻播报）或「自定义」自然语言风格输入框（如「用俏皮的小女孩语气轻声说这句话。」）；Kokoro 下可选 8 个中文发音人（女 1–4 / 男 1–4，对应 `zf_001..004`、`zm_009..012`）；两引擎共用 **语速滑杆 0.50×–1.50×**（步进 0.05；CosyVoice2 用流式 WSOLA 变速不变调，Kokoro 用原生时长预测）。这些设置保存在 `.voice-studio.json`，下次启动自动恢复。
   - **快捷键**：开始/停止、预交上屏、朗读选中文字三个热键的开关与按键录制字段。
+  - **模型**：应用内模型管理器。**下载源**可在 **ModelScope / HuggingFace** 间切换（HuggingFace 直连不可达时自动改用 `hf-mirror.com`）；一键下载 ASR 模型（Qwen3-ASR-1.7B · 4.4 GB / Qwen3-ASR-0.6B · 1.9 GB，下载完成后点「使用」即可切换识别模型并自动重启边车）；一键下载 TTS 模型（CosyVoice2-0.5B 或 Kokoro-82M，含中文发音人）；「自定义地址」支持粘贴 ModelScope/HuggingFace 模型页链接、`owner/name` 仓库名，或直接填 zip / 单文件直链；所有模型统一落到项目 `models/` 目录，界面显示实时大小/阶段/耗时与错误信息，日志在 `logs/download.log`。
   - 底部状态与「退出应用」。
 - **v1.0 胶囊与图标**：`icon.svg` 渲染的多尺寸 `icon.ico` 已嵌入 exe，窗口图标同步显示。
 - **离线 & 本地**：模型权重在本地（默认 `models/Qwen3-ASR-1.7B`），不上传任何音频。
@@ -79,21 +80,30 @@ python -m venv --system-site-packages .venv
 3. 按 `Ctrl+Shift+Space`（或点胶囊上的橙色块 / 麦克风）开始聆听，对着麦克风说话。
 4. 停顿约 0.7 秒自动定稿，文字自动输入到光标处并进入消息历史；也可在说话中途按 `Ctrl+Alt+Enter`（预交上屏）立刻把当前文字填入。
 5. 按快捷键或点红色 ✕ 结束本次聆听（应用继续常驻后台）；点绿色键再次开始。
-6. **语音播报**：在任意应用选中文字 → 按 `Ctrl+Alt+R` → 胶囊展开朗读条并开始朗读（首次使用会先加载语音模型约 8 秒，之后约 2–3 秒出第一段声音）；朗读中可点「停止朗读」，再次按热键会打断并朗读新选中的内容。想要更快/更慢或换声线，打开齿轮 →「播报」Tab 调语速或选音色/写自定义风格。
+6. **语音播报**：在任意应用选中文字 → 按 `Ctrl+Alt+R` → 胶囊展开朗读条并开始朗读（CosyVoice2 首次使用会先加载语音模型约 7–8 秒，之后约 2–3 秒出第一段声音；切到 Kokoro 82M 后加载约 2–3 秒、之后约 0.2 秒出声）；朗读中可点「停止朗读」，再次按热键会打断并朗读新选中的内容。打开齿轮 →「播报」Tab 调语速、切引擎、选音色/发音人或写自定义风格；模型未安装时到「模型」Tab 点「下载」，下载完点「使用」即可切换。
 7. 齿轮打开设置、气泡打开消息面板；退出应用只在设置底部「退出应用」。
+8. **模型管理**：设置 →「模型」Tab，选择 ModelScope 或 HuggingFace 下载源，点对应模型右侧「下载」；ASR 可选更小的 Qwen3-ASR-0.6B，TTS 可选 327 MB 的 Kokoro-82M；也支持粘贴模型页链接或 zip/直链到「自定义地址」。
 
-## 语音播报（CosyVoice2）环境
+## 一键安装与语音播报环境
 
-朗读组件需要单独准备一次（约 3.8 GB 权重，默认放在 `models/CosyVoice2-0.5B`）：
+**整套工具一次安装**（Python 边车环境 + 模型下载）：
 
 ```powershell
-# 一键：克隆 CosyVoice 源码到 tts/CosyVoice、创建 .venv-tts、安装依赖并下载模型
-.\scripts\setup-tts.ps1
+# ASR 1.7B + 运行环境；加 -WithReadAloud 同时安装 CosyVoice2 + Kokoro 朗读环境与模型；-AsrModel 0.6B 可选更小识别模型
+.\scripts\setup.ps1 -WithReadAloud
+```
+
+也可以只准备朗读运行时（约 3.8 GB CosyVoice2 + 327 MB Kokoro，模型也可之后在应用「模型」Tab 内点按钮下载）：
+
+```powershell
+.\scripts\setup-tts.ps1            # -SkipModel 只装依赖不下载模型
 ```
 
 要点（脚本已处理）：
 - 专用虚拟环境 `.venv-tts`（复用系统 CUDA torch 2.7.0）；**transformers 必须固定为 4.51.3 + tokenizers 0.21.4**，否则 CosyVoice2 会出现复读/乱码（这是实测踩到的坑）。
-- 语音边车 `asr/tts_worker.py` 通过 stdio JSON 行协议接收 `tts` 请求（含 `speed` 与 `style`）并流式返回 24 kHz PCM；Rust 侧由 `app/src/tts.rs` 管理进程、`app/src/playback.rs`（cpal）边收边播。
+- 语音边车 `asr/tts_worker.py` 通过 stdio JSON 行协议接收 `tts` 请求（含 `speed`、`style`、`voice`）并流式返回 24 kHz PCM；`--engine cosyvoice2|kokoro` 选择后端。Rust 侧由 `app/src/tts.rs` 管理进程（切换引擎/模型目录会热重启边车）、`app/src/playback.rs`（cpal）边收边播。
+- **Kokoro-82M-v1.1-zh**：`KModel` + `KPipeline(lang_code='z')`（misaki[zh] + espeak-ng 英文回退）；模型目录需含 `config.json`、`kokoro-v1_1-zh.pth`、`voices/*.pt`。3090 实测加载约 2.5 秒、首音约 0.1–0.2 秒、RTF ≈ 0.015；`speed` 由模型原生时长预测支持，`style` 不适用（使用发音人 `voice`）。ModelScope 仓库不含发音人文件，下载器会自动从 HF 镜像补齐 8 个中文发音人。
+- **模型下载器**：`scripts/model_download.py` 输出 JSON 进度行，支持 ModelScope `snapshot_download`、HuggingFace（`hf-mirror.com` 自动回退）、`owner/name` 仓库名、模型页 URL 以及 zip/tar/单文件直链（zip 解压带路径穿越防护）。
 - **长文本切片**：`split_text` 按句末标点（。！？!?；; 换行）→ 逗号 → 硬切，中文每片 ≤54 字、英文 ≤110 字；逐片调用 CosyVoice2 流式合成并立刻吐出音频块，`first_ms` 只等第一片。
 - **语速**：CosyVoice2 原生 `speed` 仅在非流式生效，因此流式路径在 worker 内用自实现的流式 **WSOLA**（1024 样本窗、半窗输出跳步、±8ms 相似度搜索）做变速不变调，不增加首包等待。
 - **音色风格**：`style` 非空时走 `inference_instruct2`（自动补 `<|endofprompt|>`，否则会把指令读出来）；为空走默认 zero-shot 参考音色。
@@ -108,7 +118,8 @@ python -m venv --system-site-packages .venv
 | `--wav <文件>` | 回放模式：开始聆听后实时回放该 wav 走同一 VAD/ASR 管线 |
 | `--no-inject` | 演示/截图模式：只识别并显示历史，不向其他窗口注入文字 |
 | `--model <目录>` | 指定模型目录（优先于 `.voice-studio.json` 与默认路径） |
-| `--tts-model <目录>` | 语音播报（CosyVoice2）模型目录（默认 `models/CosyVoice2-0.5B`） |
+| `--tts-model <目录>` | 当前语音引擎的模型目录（CosyVoice2 默认 `models/CosyVoice2-0.5B`，Kokoro 默认 `models/Kokoro-82M-v1.1-zh`） |
+| `--tts-engine <cosyvoice2\|kokoro>` | 覆盖本次启动的语音引擎（默认读取 `.voice-studio.json` 的 `tts_engine`，初始 `cosyvoice2`） |
 | `--worker-log <文件>` | 边车 stderr 日志（默认 `logs/asr-worker.log`） |
 | `--app-log <文件>` | 应用事件日志（默认 `logs/app.log`） |
 | `--ui-dump <文件>` | 启动约 90 帧后输出界面状态文本（调试/验收） |
@@ -155,14 +166,18 @@ cargo run -- --probe-wav ..\asr\samples\asr_zh.wav --capture-out out.wav
 - interim 为“对当前整句反复重解码”的结果，短句或吞字时可能抖动，定稿以 final 为准。
 - 默认 `cuda:0`；纯 CPU 机器暂未在 GUI 中提供 device 切换。
 - 蓝牙免提耳麦偶尔出现瞬时 buffer underrun，仅记日志一次，不弹提示。
-- 模型与 Python 环境需自行准备（仓库不包含）。
+- 模型与 Python 环境不随仓库分发：依赖用 `scripts/setup.ps1` 自动安装，模型在应用「模型」Tab 内一键下载（也支持 ModelScope/HuggingFace/自定义地址）。
+- 部分网络无法直连 `huggingface.co`，下载器会自动回退到 `hf-mirror.com`；若两者都不可用请改用 ModelScope 源。
+- Kokoro 不支持 CosyVoice2 的自然语言风格指令（只能选发音人）；Kokoro 的英文发音依赖 espeak-ng 回退，中英混读质量不如纯中文。
+- 安装 Kokoro 依赖时会向 `.venv-tts` 安装 spacy 等纯 Python 包（`kokoro`/`misaki` 用 `--no-deps` 安装，避免触动 torch/transformers）。
 - 朗读抓取选中文本依赖前台应用支持 Ctrl+C 复制（常见文本框/浏览器/编辑器均支持）；抓不到时自动回退朗读当前剪贴板文本。
 - 朗读首段仍需等待约 2–3 秒（CosyVoice2 流式合成固有延迟）；长文本按句切片后边合成边播，句间偶尔有很短的停顿；语速由 WSOLA 实现，0.5×/1.5× 极端档位音质会有轻微颗粒感。
 - 音色预设/自定义属于 CosyVoice2 instruct2 自然语言风格控制，不是固定声库，同一描述每次音色可能有细微浮动；自定义描述为空时自动回退默认音色。
 
 ## 致谢与协议
 
-- 语音识别模型：[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)（ModelScope: `Qwen/Qwen3-ASR-1.7B`）。
+- 语音识别模型：[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)（ModelScope: `Qwen/Qwen3-ASR-1.7B` / `Qwen/Qwen3-ASR-0.6B`）。
+- 轻量语音合成：[Kokoro-82M-v1.1-zh](https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh)（ModelScope: `hexgrad/Kokoro-82M-v1.1-zh`）；流式朗读：[CosyVoice2-0.5B](https://www.modelscope.cn/models/iic/CosyVoice2-0.5B)。
 - Rust：`eframe`/`egui`、`cpal`、`serde`/`serde_json`、`base64`、`rfd`、`winresource`。
 - Python：`qwen-asr`、`transformers`、`torch`、`soundfile`、`soxr`。
 - 本项目代码以 [MIT License](LICENSE) 开源；`asr/samples/` 示例音频来自 Qwen3-ASR 官方示例仓库，仅用于测试。

@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write as _;
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -28,8 +29,8 @@ const CARD_TOP_GAP: f32 = 10.0;
 const HISTORY_LIST_H: f32 = 236.0;
 const HISTORY_FOOTER_H: f32 = 22.0;
 const HISTORY_TOTAL_H: f32 = 376.0; // 84 pill + 10 gap + 246 list + 4 + 22 footer + 10 bottom
-const SETTINGS_BODY_H: f32 = 328.0;
-const SETTINGS_TOTAL_H: f32 = 432.0; // 84 pill + 10 gap + 328 body + 10 bottom
+const SETTINGS_BODY_H: f32 = 462.0;
+const SETTINGS_TOTAL_H: f32 = 566.0; // 84 pill + 10 gap + 462 body + 10 bottom
 const SPEAK_BODY_H: f32 = 150.0;
 const SPEAK_TOTAL_H: f32 = 254.0; // 84 pill + 10 gap + 150 body + 10 bottom
 
@@ -72,6 +73,106 @@ const VOICE_PRESETS: &[(&str, &str)] = &[
 ];
 const VOICE_CUSTOM_IDX: usize = VOICE_PRESETS.len() - 1;
 
+/// Speaker ids for the lightweight Kokoro-82M-v1.1-zh model (4 female + 4 male).
+const KOKORO_VOICES: &[(&str, &str)] = &[
+    ("zf_001", "女1"),
+    ("zf_002", "女2"),
+    ("zf_003", "女3"),
+    ("zf_004", "女4"),
+    ("zm_009", "男1"),
+    ("zm_010", "男2"),
+    ("zm_011", "男3"),
+    ("zm_012", "男4"),
+];
+
+/// Downloadable ASR presets: (preset id, title, size note, target folder under models/).
+const ASR_PRESETS: &[(&str, &str, &str, &str)] = &[
+    ("qwen3-asr-1.7b", "Qwen3-ASR-1.7B", "4.4 GB · 推荐", "Qwen3-ASR-1.7B"),
+    ("qwen3-asr-0.6b", "Qwen3-ASR-0.6B", "1.9 GB · 更轻快", "Qwen3-ASR-0.6B"),
+];
+
+/// Downloadable TTS presets: (preset id, title, size note, engine key, target folder under models/).
+const TTS_PRESETS: &[(&str, &str, &str, &str, &str)] = &[
+    ("cosyvoice2-0.5b", "CosyVoice2-0.5B", "3.8 GB · 风格指令", "cosyvoice2", "CosyVoice2-0.5B"),
+    ("kokoro-82m-zh", "Kokoro-82M", "327 MB · 超轻快", "kokoro", "Kokoro-82M-v1.1-zh"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TtsEngine {
+    CosyVoice2,
+    Kokoro,
+}
+
+impl TtsEngine {
+    fn as_str(self) -> &'static str {
+        match self {
+            TtsEngine::CosyVoice2 => "cosyvoice2",
+            TtsEngine::Kokoro => "kokoro",
+        }
+    }
+    fn from_str(s: &str) -> Self {
+        if s == "kokoro" {
+            TtsEngine::Kokoro
+        } else {
+            TtsEngine::CosyVoice2
+        }
+    }
+    fn short_label(self) -> &'static str {
+        match self {
+            TtsEngine::CosyVoice2 => "CosyVoice2 0.5B",
+            TtsEngine::Kokoro => "Kokoro 82M",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DownloadSource {
+    ModelScope,
+    HuggingFace,
+}
+
+impl DownloadSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            DownloadSource::ModelScope => "modelscope",
+            DownloadSource::HuggingFace => "huggingface",
+        }
+    }
+    fn from_str(s: &str) -> Self {
+        if s == "huggingface" {
+            DownloadSource::HuggingFace
+        } else {
+            DownloadSource::ModelScope
+        }
+    }
+}
+
+/// ASR model is usable once config.json and a finalized weights file exist at the top level.
+pub fn asr_model_ready(dir: &std::path::Path) -> bool {
+    if !dir.join("config.json").is_file() {
+        return false;
+    }
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok).any(|e| {
+                let p = e.path();
+                p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("safetensors")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn tts_model_ready(engine: TtsEngine, dir: &std::path::Path) -> bool {
+    match engine {
+        TtsEngine::CosyVoice2 => dir.join("cosyvoice2.yaml").is_file() && dir.join("llm.pt").is_file(),
+        TtsEngine::Kokoro => {
+            dir.join("config.json").is_file()
+                && dir.join("kokoro-v1_1-zh.pth").is_file()
+                && dir.join("voices").is_dir()
+        }
+    }
+}
+
 pub struct AppSettings {
     pub wav: Option<PathBuf>,
     pub device: Option<String>,
@@ -83,6 +184,15 @@ pub struct AppSettings {
     pub default_speak_speed: f32,
     pub default_speak_voice_idx: usize,
     pub default_speak_custom: String,
+    pub default_tts_engine: String,
+    pub default_kokoro_voice_idx: usize,
+    pub default_cosyvoice_dir: PathBuf,
+    pub default_kokoro_dir: PathBuf,
+    pub default_download_source: String,
+    pub models_dir: PathBuf,
+    pub download_script: PathBuf,
+    pub download_python: PathBuf,
+    pub download_log: Option<PathBuf>,
     pub worker: WorkerConfig,
 }
 
@@ -98,6 +208,7 @@ enum SettingsTab {
     Dictation,
     Speak,
     Hotkeys,
+    Models,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -200,6 +311,23 @@ pub struct VoiceApp {
     speak_speed: f32,
     speak_voice_idx: usize,
     speak_custom: String,
+    tts_engine: TtsEngine,
+    kokoro_voice_idx: usize,
+    cosyvoice_dir: PathBuf,
+    kokoro_dir: PathBuf,
+    picking_tts_dir: Option<TtsEngine>,
+    // model downloader (Settings -> 模型)
+    download_source: DownloadSource,
+    download_running: bool,
+    download_label: String,
+    download_bytes: u64,
+    download_files: u64,
+    download_total: u64,
+    download_stage: String,
+    download_started: Option<Instant>,
+    download_error: Option<String>,
+    download_done: Option<(String, Instant)>,
+    custom_url: String,
     // dictation
     dictation_enabled: bool,
     auto_enter: bool,
@@ -222,6 +350,11 @@ impl VoiceApp {
         let speak_speed = settings.default_speak_speed.clamp(0.5, 1.5);
         let speak_voice_idx = settings.default_speak_voice_idx.min(VOICE_CUSTOM_IDX);
         let speak_custom = settings.default_speak_custom.clone();
+        let tts_engine = TtsEngine::from_str(&settings.default_tts_engine);
+        let kokoro_voice_idx = settings.default_kokoro_voice_idx.min(KOKORO_VOICES.len() - 1);
+        let cosyvoice_dir = settings.default_cosyvoice_dir.clone();
+        let kokoro_dir = settings.default_kokoro_dir.clone();
+        let download_source = DownloadSource::from_str(&settings.default_download_source);
         let model_dir = settings.worker.model_dir.clone();
         asr::spawn_asr_thread(1, worker_cfg.clone(), slot.clone(), ui_tx.clone());
         let hotkey = win::spawn_hotkey_controller(ui_tx.clone(), win::initial_hotkey_config());
@@ -309,6 +442,22 @@ impl VoiceApp {
             speak_speed,
             speak_voice_idx,
             speak_custom,
+            tts_engine,
+            kokoro_voice_idx,
+            cosyvoice_dir,
+            kokoro_dir,
+            picking_tts_dir: None,
+            download_source,
+            download_running: false,
+            download_label: String::new(),
+            download_bytes: 0,
+            download_files: 0,
+            download_total: 0,
+            download_stage: String::new(),
+            download_started: None,
+            download_error: None,
+            download_done: None,
+            custom_url: String::new(),
             dictation_enabled: true,
             auto_enter: false,
             append_space: false,
@@ -562,6 +711,67 @@ impl VoiceApp {
                     self.log_app(&format!("speech finished id={id}"));
                 }
             }
+            UiEvent::TtsDirPicked { engine, path } => {
+                self.picking_tts_dir = None;
+                match path {
+                    Some(path) => {
+                        let eng = TtsEngine::from_str(&engine);
+                        let dir = PathBuf::from(&path);
+                        let ok = match eng {
+                            TtsEngine::CosyVoice2 => dir.join("cosyvoice2.yaml").is_file(),
+                            TtsEngine::Kokoro => dir.join("config.json").is_file(),
+                        };
+                        if ok {
+                            self.use_tts_preset(eng, dir);
+                        } else {
+                            self.log_app(&format!("tts model dir rejected ({engine}): {path}"));
+                            self.set_banner(match eng {
+                                TtsEngine::CosyVoice2 => "所选目录不是 CosyVoice2 模型（缺少 cosyvoice2.yaml）",
+                                TtsEngine::Kokoro => "所选目录不是 Kokoro 模型（缺少 config.json）",
+                            });
+                        }
+                    }
+                    None => self.log_app("tts model dir pick cancelled"),
+                }
+            }
+            UiEvent::DownloadProgress { bytes, files, total, stage } => {
+                if !self.download_running {
+                    return;
+                }
+                if !stage.is_empty() && stage != self.download_stage {
+                    self.log_app(&format!("download status: {stage}"));
+                    self.download_stage = stage;
+                }
+                if bytes > 0 {
+                    self.download_bytes = bytes;
+                }
+                if files > 0 {
+                    self.download_files = files;
+                }
+                if total > 0 {
+                    self.download_total = total;
+                }
+            }
+            UiEvent::DownloadDone { target } => {
+                self.download_running = false;
+                self.download_stage = "下载完成".to_string();
+                self.download_error = None;
+                self.download_done = Some((target.clone(), Instant::now()));
+                self.log_app(&format!(
+                    "download done target={target} bytes={} elapsed_s={:.1}",
+                    self.download_bytes,
+                    self.download_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0)
+                ));
+                self.set_banner(format!("模型下载完成：{target}"));
+            }
+            UiEvent::DownloadError { error } => {
+                self.download_running = false;
+                self.download_stage = "下载失败".to_string();
+                self.download_error = Some(error.clone());
+                self.download_done = None;
+                self.log_app(&format!("download error: {error}"));
+                self.set_banner(format!("模型下载失败：{error}"));
+            }
             UiEvent::ModelDirPicked(picked) => {
                 self.picking_model = false;
                 match picked {
@@ -720,9 +930,30 @@ impl VoiceApp {
         });
     }
 
-    fn ensure_tts_worker(&mut self) {
+    fn current_tts_dir(&self) -> PathBuf {
+        match self.tts_engine {
+            TtsEngine::CosyVoice2 => self.cosyvoice_dir.clone(),
+            TtsEngine::Kokoro => self.kokoro_dir.clone(),
+        }
+    }
+
+    fn ensure_tts_worker(&mut self) -> bool {
+        let dir = self.current_tts_dir();
+        if !tts_model_ready(self.tts_engine, &dir) {
+            let hint = match self.tts_engine {
+                TtsEngine::CosyVoice2 => "未找到 CosyVoice2 模型，请到 设置 →「模型」下载或选择目录",
+                TtsEngine::Kokoro => "未找到 Kokoro 模型，请到 设置 →「模型」下载",
+            };
+            self.log_app(&format!(
+                "tts model missing engine={} dir={}",
+                self.tts_engine.as_str(),
+                dir.display()
+            ));
+            self.set_banner(hint);
+            return false;
+        }
         if self.tts_started {
-            return;
+            return true;
         }
         self.tts_started = true;
         self.tts_tx = None;
@@ -730,8 +961,15 @@ impl VoiceApp {
         self.tts_tx = Some(tx);
         let gen = self.tts_gen;
         self.tts_status = Status::Loading;
+        self.settings.tts.engine = self.tts_engine.as_str().to_string();
+        self.settings.tts.model_dir = dir.clone();
         tts::spawn_tts_thread(gen, self.settings.tts.clone(), rx, self.ui_tx.clone());
-        self.log_app(&format!("tts worker spawn gen={gen} model={}", self.settings.tts.model_dir.display()));
+        self.log_app(&format!(
+            "tts worker spawn gen={gen} engine={} model={}",
+            self.tts_engine.as_str(),
+            dir.display()
+        ));
+        true
     }
 
     fn begin_speak(&mut self, text: String, source: &str) {
@@ -743,7 +981,9 @@ impl VoiceApp {
             text = text.chars().take(2000).collect();
             text.push('…');
         }
-        self.ensure_tts_worker();
+        if !self.ensure_tts_worker() {
+            return;
+        }
         if self.playback.is_none() {
             match playback::spawn_playback(self.ui_tx.clone()) {
                 Ok(pb) => self.playback = Some(pb),
@@ -763,29 +1003,44 @@ impl VoiceApp {
             pb.stop();
         }
         let speed = self.speak_speed.clamp(0.5, 1.5);
-        let style = self.effective_style();
+        let (style, voice) = match self.tts_engine {
+            TtsEngine::CosyVoice2 => (self.effective_style(), String::new()),
+            TtsEngine::Kokoro => {
+                let idx = self.kokoro_voice_idx.min(KOKORO_VOICES.len() - 1);
+                (String::new(), KOKORO_VOICES[idx].0.to_string())
+            }
+        };
         if let Some(tx) = &self.tts_tx {
-            let _ = tx.send(TtsMsg::Speak { id, text: text.clone(), speed, style: style.clone() });
+            let _ = tx.send(TtsMsg::Speak { id, text: text.clone(), speed, style: style.clone(), voice: voice.clone() });
         }
         let preview: String = text.chars().take(24).collect();
-        let voice = self.voice_label();
+        let voice_label = self.voice_label();
         self.log_app(&format!(
-            "speak start id={id} source={source} chars={} speed={speed:.2} voice={voice} style={style:?} text={:?}",
+            "speak start id={id} source={source} engine={} chars={} speed={speed:.2} voice={voice_label} style={style:?} text={:?}",
+            self.tts_engine.as_str(),
             text.chars().count(),
             preview
         ));
     }
 
     fn voice_label(&self) -> String {
-        let idx = self.speak_voice_idx.min(VOICE_CUSTOM_IDX);
-        if idx == VOICE_CUSTOM_IDX {
-            if self.speak_custom.trim().is_empty() {
-                "自定义(空→默认)".to_string()
-            } else {
-                "自定义".to_string()
+        match self.tts_engine {
+            TtsEngine::CosyVoice2 => {
+                let idx = self.speak_voice_idx.min(VOICE_CUSTOM_IDX);
+                if idx == VOICE_CUSTOM_IDX {
+                    if self.speak_custom.trim().is_empty() {
+                        "自定义(空→默认)".to_string()
+                    } else {
+                        "自定义".to_string()
+                    }
+                } else {
+                    VOICE_PRESETS[idx].0.to_string()
+                }
             }
-        } else {
-            VOICE_PRESETS[idx].0.to_string()
+            TtsEngine::Kokoro => {
+                let idx = self.kokoro_voice_idx.min(KOKORO_VOICES.len() - 1);
+                format!("{} ({})", KOKORO_VOICES[idx].1, KOKORO_VOICES[idx].0)
+            }
         }
     }
 
@@ -796,6 +1051,232 @@ impl VoiceApp {
         } else {
             VOICE_PRESETS[idx].1.to_string()
         }
+    }
+
+    /// Stop the current TTS sidecar so the next speak lazily starts it with new engine/model.
+    fn restart_tts_backend(&mut self) {
+        if let Some(tx) = &self.tts_tx {
+            let _ = tx.send(TtsMsg::Shutdown);
+        }
+        if let Some(pb) = &self.playback {
+            pb.stop();
+        }
+        self.tts_started = false;
+        self.tts_tx = None;
+        self.tts_gen += 1;
+        self.tts_status = Status::Loading;
+        if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
+            self.speak_state = SpeakState::Stopped;
+        }
+    }
+
+    fn switch_tts_engine(&mut self, engine: TtsEngine, why: &str) {
+        if self.tts_engine == engine {
+            return;
+        }
+        self.log_app(&format!("tts engine switch {} -> {} ({why})", self.tts_engine.as_str(), engine.as_str()));
+        self.tts_engine = engine;
+        self.persist_config("tts_engine", serde_json::json!(engine.as_str()));
+        self.restart_tts_backend();
+    }
+
+    fn apply_tts_model_dir(&mut self, engine: TtsEngine, dir: PathBuf) {
+        let key = match engine {
+            TtsEngine::CosyVoice2 => "tts_model_dir",
+            TtsEngine::Kokoro => "kokoro_model_dir",
+        };
+        match engine {
+            TtsEngine::CosyVoice2 => self.cosyvoice_dir = dir.clone(),
+            TtsEngine::Kokoro => self.kokoro_dir = dir.clone(),
+        }
+        self.persist_config(key, serde_json::json!(dir.to_string_lossy()));
+        if self.tts_engine == engine {
+            self.restart_tts_backend();
+        }
+        self.log_app(&format!("tts model dir [{}] -> {}", engine.as_str(), dir.display()));
+    }
+
+    fn use_tts_preset(&mut self, engine: TtsEngine, dir: PathBuf) {
+        let changed = self.tts_engine != engine;
+        if changed {
+            self.tts_engine = engine;
+            self.persist_config("tts_engine", serde_json::json!(engine.as_str()));
+        }
+        self.apply_tts_model_dir(engine, dir);
+    }
+
+    fn pick_tts_model_dir(&mut self, engine: TtsEngine) {
+        if self.picking_tts_dir.is_some() {
+            return;
+        }
+        self.picking_tts_dir = Some(engine);
+        let tx = self.ui_tx.clone();
+        let start = match engine {
+            TtsEngine::CosyVoice2 => self.cosyvoice_dir.clone(),
+            TtsEngine::Kokoro => self.kokoro_dir.clone(),
+        };
+        let title = match engine {
+            TtsEngine::CosyVoice2 => "选择 CosyVoice2 模型目录",
+            TtsEngine::Kokoro => "选择 Kokoro 模型目录",
+        };
+        self.log_app(&format!("tts dir picker opened engine={}", engine.as_str()));
+        let _ = std::thread::Builder::new().name("pick-tts-dir".into()).spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title(title)
+                .set_directory(&start)
+                .pick_folder();
+            let _ = tx.send(UiEvent::TtsDirPicked {
+                engine: engine.as_str().to_string(),
+                path: picked.map(|p| p.to_string_lossy().to_string()),
+            });
+        });
+    }
+
+    fn start_preset_download(&mut self, preset: &str, label: &str) {
+        self.spawn_download(vec!["--preset".to_string(), preset.to_string()], label);
+    }
+
+    fn start_custom_download(&mut self) {
+        let url = self.custom_url.trim().to_string();
+        if url.is_empty() {
+            self.set_banner("请先填写模型地址或仓库名（owner/name）");
+            return;
+        }
+        let label = url.chars().take(40).collect::<String>();
+        self.spawn_download(vec!["--url".to_string(), url], &label);
+    }
+
+    fn spawn_download(&mut self, extra_args: Vec<String>, label: &str) {
+        if self.download_running {
+            self.set_banner("已有下载任务在进行中");
+            return;
+        }
+        let Some(log_path) = self.settings.download_log.clone() else { return };
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut cmd = Command::new(&self.settings.download_python);
+        cmd.arg(&self.settings.download_script)
+            .arg("--models-dir")
+            .arg(&self.settings.models_dir)
+            .arg("--source")
+            .arg(self.download_source.as_str())
+            .args(&extra_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        self.download_running = true;
+        self.download_label = label.to_string();
+        self.download_bytes = 0;
+        self.download_files = 0;
+        self.download_total = 0;
+        self.download_stage = "连接下载源…".to_string();
+        self.download_started = Some(Instant::now());
+        self.download_error = None;
+        self.download_done = None;
+        self.log_app(&format!(
+            "download start label={label:?} source={} args={extra_args:?} python={}",
+            self.download_source.as_str(),
+            self.settings.download_python.display()
+        ));
+        let tx = self.ui_tx.clone();
+        let script = self.settings.download_script.clone();
+        let python = self.settings.download_python.clone();
+        let _ = std::thread::Builder::new().name("model-download".into()).spawn(move || {
+            if !script.is_file() {
+                let _ = tx.send(UiEvent::DownloadError { error: format!("找不到下载脚本：{}", script.display()) });
+                return;
+            }
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(UiEvent::DownloadError {
+                        error: format!("无法启动下载器（{}）：{e}", python.display()),
+                    });
+                    return;
+                }
+            };
+            let stderr = child.stderr.take();
+            let log_path2 = log_path.clone();
+            let _ = std::thread::Builder::new().name("model-download-log".into()).spawn(move || {
+                let Some(stderr) = stderr else { return };
+                let mut sink = File::create(&log_path2).ok();
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if let Some(f) = sink.as_mut() {
+                        let _ = writeln!(f, "{line}");
+                        let _ = f.flush();
+                    }
+                }
+            });
+            let mut saw_end = false;
+            if let Some(stdout) = child.stdout.take() {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+                    match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                        "start" => {
+                            let target = v.get("target").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let _ = tx.send(UiEvent::DownloadProgress {
+                                bytes: 0,
+                                files: 0,
+                                total: 0,
+                                stage: if target.is_empty() { "开始下载…".to_string() } else { format!("准备下载 → {target}") },
+                            });
+                        }
+                        "status" => {
+                            let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            if !msg.is_empty() {
+                                let _ = tx.send(UiEvent::DownloadProgress {
+                                    bytes: 0,
+                                    files: 0,
+                                    total: 0,
+                                    stage: msg,
+                                });
+                            }
+                        }
+                        "progress" => {
+                            let bytes = v.get("bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let files = v.get("files").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let _ = tx.send(UiEvent::DownloadProgress {
+                                bytes,
+                                files,
+                                total,
+                                stage: String::new(),
+                            });
+                        }
+                        "done" => {
+                            saw_end = true;
+                            let target = v.get("target").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let _ = tx.send(UiEvent::DownloadDone { target });
+                            break;
+                        }
+                        "error" => {
+                            saw_end = true;
+                            let error = v.get("error").and_then(|x| x.as_str()).unwrap_or("未知错误").to_string();
+                            let _ = tx.send(UiEvent::DownloadError { error });
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let _ = child.wait();
+            if !saw_end {
+                let _ = tx.send(UiEvent::DownloadError { error: "下载进程意外结束，请查看 logs/download.log".to_string() });
+            }
+        });
     }
 
     /// Merge a single key into .voice-studio.json without dropping other saved values.
@@ -820,6 +1301,7 @@ impl VoiceApp {
         self.persist_config("speak_speed", serde_json::json!((self.speak_speed * 100.0).round() / 100.0));
         self.persist_config("speak_voice_idx", serde_json::json!(self.speak_voice_idx));
         self.persist_config("speak_custom", serde_json::json!(self.speak_custom));
+        self.persist_config("kokoro_voice_idx", serde_json::json!(self.kokoro_voice_idx));
     }
 
     fn stop_speak(&mut self, why: &str) {
@@ -1244,6 +1726,13 @@ impl VoiceApp {
         let mut focus_capture: Option<HotkeyKind> = None;
         let mut do_pick_model = false;
         let mut save_speak = false;
+        let mut switch_engine_to: Option<TtsEngine> = None;
+        let mut use_tts: Option<(TtsEngine, PathBuf)> = None;
+        let mut use_asr: Option<PathBuf> = None;
+        let mut start_dl_preset: Option<(String, String)> = None;
+        let mut start_dl_custom = false;
+        let mut pick_tts: Option<TtsEngine> = None;
+        let mut save_source: Option<DownloadSource> = None;
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
 
@@ -1312,17 +1801,19 @@ impl VoiceApp {
             }
         }
 
-        // Segmented tabs: 听写 / 播报 / 快捷键
+        // Segmented tabs: 听写 / 播报 / 快捷键 / 模型
         let mut tab_idx = match self.settings_tab {
             SettingsTab::Dictation => 0,
             SettingsTab::Speak => 1,
             SettingsTab::Hotkeys => 2,
+            SettingsTab::Models => 3,
         };
-        if apple_segmented(ui, "settings_tabs", &["听写", "播报", "快捷键"], &mut tab_idx) {
+        if apple_segmented(ui, "settings_tabs", &["听写", "播报", "快捷键", "模型"], &mut tab_idx) {
             self.settings_tab = match tab_idx {
                 0 => SettingsTab::Dictation,
                 1 => SettingsTab::Speak,
-                _ => SettingsTab::Hotkeys,
+                2 => SettingsTab::Hotkeys,
+                _ => SettingsTab::Models,
             };
             self.log_app(&format!("settings tab -> {:?}", self.settings_tab));
         }
@@ -1409,28 +1900,70 @@ impl VoiceApp {
 
             }
             SettingsTab::Speak => {
-                let cur = self.speak_voice_idx.min(VOICE_CUSTOM_IDX);
-                let custom_mode = cur == VOICE_CUSTOM_IDX;
-                settings_header(ui, "朗读", true);
-                let group_h = if custom_mode { 44.0 + 1.0 + 38.0 + 1.0 + 38.0 } else { 44.0 + 1.0 + 38.0 };
-                settings_group(ui, group_h, |ui| {
+                let eng = self.tts_engine;
+                settings_header(ui, "语音引擎", true);
+                settings_group(ui, 44.0, |ui| {
                     settings_row(ui, 44.0, |ui| {
-                        ui.label(RichText::new("音色").size(13.0).color(SF_LABEL));
+                        ui.label(RichText::new("引擎").size(13.0).color(SF_LABEL));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let mut chosen: Option<usize> = None;
-                            for (i, (name, _)) in VOICE_PRESETS.iter().enumerate().rev() {
-                                if apple_chip(ui, name, cur == i).clicked() {
-                                    chosen = Some(i);
-                                }
+                            let kk_sel = eng == TtsEngine::Kokoro;
+                            if apple_chip(ui, "Kokoro 82M · 超轻快", kk_sel).clicked() && !kk_sel {
+                                switch_engine_to = Some(TtsEngine::Kokoro);
                             }
-                            if let Some(i) = chosen {
-                                self.speak_voice_idx = i;
-                                save_speak = true;
-                                self.log_app(&format!("speak voice -> {}", VOICE_PRESETS[i].0));
+                            let cv_sel = eng == TtsEngine::CosyVoice2;
+                            if apple_chip(ui, "CosyVoice2 0.5B · 风格丰富", cv_sel).clicked() && !cv_sel {
+                                switch_engine_to = Some(TtsEngine::CosyVoice2);
                             }
                         });
                     });
+                });
+                let cur = self.speak_voice_idx.min(VOICE_CUSTOM_IDX);
+                let custom_mode = eng == TtsEngine::CosyVoice2 && cur == VOICE_CUSTOM_IDX;
+                settings_header(ui, "朗读参数", false);
+                let group_h = if custom_mode { 44.0 + 1.0 + 38.0 + 1.0 + 38.0 } else { 44.0 + 1.0 + 38.0 };
+                settings_group(ui, group_h, |ui| {
+                    match eng {
+                        TtsEngine::CosyVoice2 => {
+                            settings_row(ui, 44.0, |ui| {
+                                ui.label(RichText::new("音色").size(13.0).color(SF_LABEL));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let mut chosen: Option<usize> = None;
+                                    for (i, (name, _)) in VOICE_PRESETS.iter().enumerate().rev() {
+                                        if apple_chip(ui, name, cur == i).clicked() {
+                                            chosen = Some(i);
+                                        }
+                                    }
+                                    if let Some(i) = chosen {
+                                        self.speak_voice_idx = i;
+                                        save_speak = true;
+                                        self.log_app(&format!("speak voice -> {}", VOICE_PRESETS[i].0));
+                                    }
+                                });
+                            });
+                        }
+                        TtsEngine::Kokoro => {
+                            settings_row(ui, 44.0, |ui| {
+                                ui.label(RichText::new("发音人").size(13.0).color(SF_LABEL));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let mut chosen: Option<usize> = None;
+                                    let kidx = self.kokoro_voice_idx.min(KOKORO_VOICES.len() - 1);
+                                    for (i, (_, short)) in KOKORO_VOICES.iter().enumerate().rev() {
+                                        if apple_chip(ui, short, kidx == i).clicked() {
+                                            chosen = Some(i);
+                                        }
+                                    }
+                                    if let Some(i) = chosen {
+                                        self.kokoro_voice_idx = i;
+                                        save_speak = true;
+                                        self.log_app(&format!("kokoro voice -> {}", KOKORO_VOICES[i].0));
+                                    }
+                                });
+                            });
+                        }
+                    }
                     settings_separator(ui);
                     settings_row(ui, 38.0, |ui| {
                         ui.label(RichText::new("语速").size(13.0).color(SF_LABEL));
@@ -1466,17 +1999,34 @@ impl VoiceApp {
                     }
                 });
                 ui.add_space(6.0);
+                let model_dir = self.current_tts_dir();
+                let ready = tts_model_ready(eng, &model_dir);
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 16.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.add_space(2.0);
-                        let (st, sc) = match (&self.tts_status, self.tts_started) {
-                            (_, false) => ("语音模型：首次朗读时自动加载".to_string(), SF_SECONDARY),
-                            (Status::Loading, _) => ("语音模型加载中…".to_string(), SF_SECONDARY),
-                            (Status::Ready { device, .. }, _) => (format!("语音模型就绪 · {}", short_device(device)), SF_SECONDARY),
-                            (Status::Failed(e), _) => (format!("语音模型加载失败：{e}"), SF_RED),
-                            (Status::Exited(_), _) => ("语音模型已退出".to_string(), SF_RED),
+                        let (st, sc) = if !ready {
+                            (
+                                format!(
+                                    "未找到模型（{}）· 请到「模型」Tab 下载或选择目录",
+                                    short_path(&model_dir)
+                                ),
+                                AMBER,
+                            )
+                        } else {
+                            match (&self.tts_status, self.tts_started) {
+                                (_, false) => (
+                                    format!("{} · 首次朗读时自动加载（{}）", eng.short_label(), short_path(&model_dir)),
+                                    SF_SECONDARY,
+                                ),
+                                (Status::Loading, _) => ("语音模型加载中…".to_string(), SF_SECONDARY),
+                                (Status::Ready { device, .. }, _) => {
+                                    (format!("语音模型就绪 · {}", short_device(device)), SF_SECONDARY)
+                                }
+                                (Status::Failed(e), _) => (format!("语音模型加载失败：{e}"), SF_RED),
+                                (Status::Exited(_), _) => ("语音模型已退出".to_string(), SF_RED),
+                            }
                         };
                         ui.label(RichText::new(st).size(11.0).color(sc));
                     },
@@ -1487,7 +2037,11 @@ impl VoiceApp {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.add_space(2.0);
-                        ui.label(RichText::new("长文本会自动按句切片，边合成边播放；再次按朗读热键可打断重读。").size(11.0).color(SF_TERTIARY));
+                        let hint = match eng {
+                            TtsEngine::CosyVoice2 => "长文本会自动按句切片，边合成边播放；再次按朗读热键可打断重读。",
+                            TtsEngine::Kokoro => "Kokoro 首音更快（约 0.2 秒）、体积仅 327 MB；风格指令仅 CosyVoice2 支持。",
+                        };
+                        ui.label(RichText::new(hint).size(11.0).color(SF_TERTIARY));
                     },
                 );
             }
@@ -1608,6 +2162,181 @@ impl VoiceApp {
                         });
 
             }
+            SettingsTab::Models => {
+                // Download source (ModelScope / HuggingFace with automatic mirror fallback)
+                settings_header(ui, "下载源", true);
+                settings_group(ui, 44.0, |ui| {
+                    settings_row(ui, 44.0, |ui| {
+                        ui.label(RichText::new("模型来源").size(13.0).color(SF_LABEL));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut sel = match self.download_source {
+                                DownloadSource::ModelScope => 0usize,
+                                DownloadSource::HuggingFace => 1usize,
+                            };
+                            if apple_segmented_w(ui, "dl_source", &["ModelScope", "HuggingFace"], &mut sel, 240.0) {
+                                save_source = Some(if sel == 1 {
+                                    DownloadSource::HuggingFace
+                                } else {
+                                    DownloadSource::ModelScope
+                                });
+                            }
+                        });
+                    });
+                });
+
+                // ASR models
+                settings_header(ui, "语音识别模型 (ASR)", false);
+                settings_group(ui, 73.0, |ui| {
+                    for (i, (id, title, note, target)) in ASR_PRESETS.iter().enumerate() {
+                        if i > 0 {
+                            settings_separator(ui);
+                        }
+                        let dir = self.settings.models_dir.join(target);
+                        let installed = asr_model_ready(&dir);
+                        let current = self.model_dir == dir && installed;
+                        settings_row(ui, 36.0, |ui| {
+                            ui.label(RichText::new(format!("{title} · {note}")).size(12.5).color(SF_LABEL));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if installed {
+                                    if current {
+                                        ui.label(RichText::new("使用中").size(12.0).color(SF_SWITCH_ON));
+                                    } else if ui
+                                        .add_enabled(!self.download_running, apple_button("使用", false))
+                                        .clicked()
+                                    {
+                                        use_asr = Some(dir.clone());
+                                    }
+                                } else if ui
+                                    .add_enabled(!self.download_running, apple_button("下载", false))
+                                    .clicked()
+                                {
+                                    start_dl_preset = Some((id.to_string(), title.to_string()));
+                                }
+                            });
+                        });
+                    }
+                });
+
+                // TTS models
+                settings_header(ui, "语音播报模型 (TTS)", false);
+                settings_group(ui, 110.0, |ui| {
+                    for (i, (id, title, note, eng_key, target)) in TTS_PRESETS.iter().enumerate() {
+                        if i > 0 {
+                            settings_separator(ui);
+                        }
+                        let engine = TtsEngine::from_str(eng_key);
+                        let dir = self.settings.models_dir.join(target);
+                        let installed = tts_model_ready(engine, &dir);
+                        let current = self.tts_engine == engine && self.current_tts_dir() == dir;
+                        settings_row(ui, 36.0, |ui| {
+                            ui.label(RichText::new(format!("{title} · {note}")).size(12.5).color(SF_LABEL));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if installed {
+                                    if current {
+                                        ui.label(RichText::new("使用中").size(12.0).color(SF_SWITCH_ON));
+                                    } else if ui
+                                        .add_enabled(!self.download_running, apple_button("使用", false))
+                                        .clicked()
+                                    {
+                                        use_tts = Some((engine, dir.clone()));
+                                    }
+                                } else if ui
+                                    .add_enabled(!self.download_running, apple_button("下载", false))
+                                    .clicked()
+                                {
+                                    start_dl_preset = Some((id.to_string(), title.to_string()));
+                                }
+                            });
+                        });
+                    }
+                    settings_separator(ui);
+                    settings_row(ui, 36.0, |ui| {
+                        ui.label(
+                            RichText::new(format!("当前目录 · {}", short_path(&self.current_tts_dir())))
+                                .size(12.0)
+                                .color(SF_SECONDARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let eng = self.tts_engine;
+                            let label = if self.picking_tts_dir.is_some() { "选择中…" } else { "选择…" };
+                            if ui
+                                .add_enabled(self.picking_tts_dir.is_none(), apple_button(label, false))
+                                .clicked()
+                            {
+                                pick_tts = Some(eng);
+                            }
+                        });
+                    });
+                });
+
+                // Custom URL / repo
+                settings_header(ui, "自定义地址", false);
+                settings_group(ui, 40.0, |ui| {
+                    settings_row(ui, 40.0, |ui| {
+                        let w = (ui.available_width() - 62.0).max(120.0);
+                        let resp = ui.add_enabled(
+                            !self.download_running,
+                            egui::TextEdit::singleline(&mut self.custom_url)
+                                .hint_text("模型页链接、owner/name、zip 或直链")
+                                .desired_width(w)
+                                .font(FontId::proportional(12.2))
+                                .text_color(SF_LABEL),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            start_dl_custom = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add_enabled(!self.download_running, apple_button("下载", false))
+                            .clicked()
+                        {
+                            start_dl_custom = true;
+                        }
+                    });
+                });
+                ui.add_space(5.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add_space(2.0);
+                        if self.download_running {
+                            let mb = self.download_bytes as f64 / 1_048_576.0;
+                            let pct = if self.download_total > 0 {
+                                format!(" · {:.0}%", self.download_bytes as f64 / self.download_total as f64 * 100.0)
+                            } else {
+                                String::new()
+                            };
+                            let secs = self.download_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "下载中：{} · {:.1} MB{} · {}s · {}",
+                                    self.download_label, mb, pct, secs, self.download_stage
+                                ))
+                                .size(11.0)
+                                .color(ORANGE),
+                            );
+                        } else if let Some(e) = &self.download_error {
+                            ui.label(RichText::new(format!("下载失败：{e}")).size(11.0).color(SF_RED));
+                        } else if let Some((t, _)) = &self.download_done {
+                            ui.label(
+                                RichText::new(format!("已下载到 {}", short_path(std::path::Path::new(t))))
+                                    .size(11.0)
+                                    .color(SF_SWITCH_ON),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "下载目录：{} · 每个模型一个文件夹，完成后点「使用」切换。",
+                                    short_path(&self.settings.models_dir)
+                                ))
+                                .size(11.0)
+                                .color(SF_TERTIARY),
+                            );
+                        }
+                    },
+                );
+            }
         }
 
         // Footer — pinned near the bottom of the body; status line left, destructive quit right
@@ -1679,6 +2408,29 @@ impl VoiceApp {
             self.log_app("quit requested from settings panel");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if let Some(engine) = switch_engine_to {
+            self.switch_tts_engine(engine, "settings");
+        }
+        if let Some((engine, dir)) = use_tts {
+            self.use_tts_preset(engine, dir);
+        }
+        if let Some(dir) = use_asr {
+            self.apply_model_dir(dir);
+        }
+        if let Some((id, label)) = start_dl_preset {
+            self.start_preset_download(&id, &label);
+        }
+        if start_dl_custom {
+            self.start_custom_download();
+        }
+        if let Some(eng) = pick_tts {
+            self.pick_tts_model_dir(eng);
+        }
+        if let Some(src) = save_source {
+            self.download_source = src;
+            self.persist_config("download_source", serde_json::json!(src.as_str()));
+            self.log_app(&format!("download source -> {}", src.as_str()));
+        }
         if save_speak {
             self.save_speak_settings();
         }
@@ -1747,18 +2499,20 @@ impl VoiceApp {
             self.drag_anchor = None;
         }
 
-        // ---- status block: orange & equalizer while listening, calm neutral tile when idle ----
+        // ---- status block: animated mini visualizer (idle / listening / reading aloud) ----
         let listening = self.call_active;
+        let speaking = !listening && matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking);
         let now = self.time;
         let ink = Color32::from_rgb(26, 20, 8);
         let toggle_hovered = r_toggle.hovered() || r_mic.hovered();
         let toggle_pressed = r_toggle.is_pointer_button_down_on() || r_mic.is_pointer_button_down_on();
         let (th, _, tp) = btn_state(ctx, "status_block", toggle_hovered, false, toggle_pressed);
         let toggle_rect = toggle_rect.expand(-1.2 * tp);
+        let bx: [f32; 5] = [29.5, 37.2, 45.0, 52.8, 60.5];
         if listening {
             for k in 0..2 {
                 let phase = ((now * 1.5 + k as f32 * 0.5) % 1.0 + 1.0) % 1.0;
-                let spread = phase * 6.0;
+                let spread = phase * 6.5;
                 let alpha = (1.0 - phase) * 0.34;
                 painter.rect_filled(toggle_rect.expand(spread), 17.0 + spread, ORANGE.gamma_multiply(alpha));
             }
@@ -1766,18 +2520,54 @@ impl VoiceApp {
             let base_col = mix(ORANGE, Color32::from_rgb(255, 190, 72), pulse * 0.6);
             let toggle_fill = mix(base_col, Color32::WHITE, 0.16 * th).gamma_multiply(1.0 - 0.08 * tp);
             painter.rect_filled(toggle_rect, 17.0, toggle_fill);
-            // two ink bars behaving like a tiny equalizer while recording
-            let h1 = 8.6 + 6.6 * (0.5 + 0.5 * (now * 6.2).sin());
-            let h2 = 8.6 + 6.6 * (0.5 + 0.5 * (now * 6.2 + 2.3).sin());
-            painter.rect_filled(Rect::from_center_size(Pos2::new(37.0, 42.0), Vec2::new(5.0, h1)), 2.5, ink);
-            painter.rect_filled(Rect::from_center_size(Pos2::new(53.0, 42.0), Vec2::new(5.0, h2)), 2.5, ink);
+            // glossy top sheen with a slow travelling highlight
+            let sheen_x = toggle_rect.left() + ((now * 0.55) % 1.0) * toggle_rect.width();
+            let sheen = Rect::from_center_size(Pos2::new(sheen_x, toggle_rect.top() + 5.0), Vec2::new(18.0, 7.0));
+            painter.rect_filled(sheen, 4.0, Color32::from_white_alpha(26));
+            // five ink equalizer bars swaying with live input level
+            let lvl = self.level_smooth.clamp(0.0, 1.0);
+            for (i, x) in bx.iter().enumerate() {
+                let phase = now * 7.4 + i as f32 * 1.15;
+                let env = 0.42 + 0.58 * (0.5 + 0.5 * phase.sin());
+                let center = 0.58 + 0.42 * (1.0 - ((i as f32 - 2.0) / 2.0).abs());
+                let h = 4.6 + (5.0 + 15.5 * lvl.powf(0.72)) * env * center;
+                let yoff = 0.7 * (now * 3.8 + i as f32 * 0.9).sin();
+                painter.rect_filled(Rect::from_center_size(Pos2::new(*x, 42.0 + yoff), Vec2::new(4.2, h)), 2.1, ink);
+            }
+        } else if speaking {
+            // reading aloud: amber tile with calm rhythmic bars + soft breathing rings
+            for k in 0..2 {
+                let phase = ((now * 0.9 + k as f32 * 0.5) % 1.0 + 1.0) % 1.0;
+                let spread = phase * 5.5;
+                painter.rect_filled(toggle_rect.expand(spread), 17.0 + spread, AMBER.gamma_multiply((1.0 - phase) * 0.26));
+            }
+            let swing = 0.5 + 0.5 * (now * 2.6).sin();
+            let base_col = mix(ORANGE, AMBER, 0.35 + 0.45 * swing);
+            let fill = mix(base_col, Color32::WHITE, 0.16 * th).gamma_multiply(1.0 - 0.08 * tp);
+            painter.rect_filled(toggle_rect, 17.0, fill);
+            let lvl = self.level_smooth.clamp(0.0, 1.0) * 0.4;
+            for (i, x) in bx.iter().enumerate() {
+                let phase = now * 4.6 + i as f32 * 1.25;
+                let env = 0.40 + 0.60 * (0.5 + 0.5 * phase.sin());
+                let center = 0.55 + 0.45 * (1.0 - ((i as f32 - 2.0) / 2.0).abs());
+                let h = 4.4 + (4.5 + 11.0 * env + 4.0 * lvl) * center;
+                painter.rect_filled(Rect::from_center_size(Pos2::new(*x, 42.0), Vec2::new(4.2, h)), 2.1, ink);
+            }
         } else {
-            // idle: no orange and no glow — a quiet neutral tile with a single soft dot
+            // idle: neutral tile with five faint micro-bars drifting in a gentle wave
             let breath = 0.5 + 0.5 * (now * 1.6).sin();
+            let halo_a = (breath * 5.0) as u8;
+            painter.rect_filled(toggle_rect.expand(1.2 + 1.2 * breath), 18.0, Color32::from_white_alpha(halo_a));
             let base = mix(SF_CELL, Color32::from_rgb(58, 58, 62), breath * 0.6);
             let fill = mix(base, Color32::WHITE, 0.10 * th).gamma_multiply(1.0 - 0.08 * tp);
             painter.rect_filled(toggle_rect, 17.0, fill);
-            painter.circle_filled(Pos2::new(45.0, 42.0), 4.4 + 0.7 * breath, SF_SECONDARY);
+            for (i, x) in bx.iter().enumerate() {
+                let wave = 0.5 + 0.5 * (now * 2.1 + i as f32 * 0.95).sin();
+                let center = 0.62 + 0.38 * (1.0 - ((i as f32 - 2.0) / 2.0).abs());
+                let h = 3.4 + (2.2 + 4.4 * wave) * center;
+                let c = mix(SF_TERTIARY, SF_SECONDARY, wave * 0.75 + 0.12 * ((i as f32 - 2.0).abs()));
+                painter.rect_filled(Rect::from_center_size(Pos2::new(*x, 42.0), Vec2::new(3.2, h)), 1.6, c);
+            }
         }
 
         // ---- waveform: orange -> yellow while listening, muted grey while idle ----
@@ -2324,6 +3114,10 @@ fn hotkey_status(capturing: bool, hint: &Option<String>, enabled: bool, ok: bool
 /// Apple-style segmented control (dark track, rounded active pill).
 fn apple_segmented(ui: &mut egui::Ui, salt: &str, options: &[&str], selected: &mut usize) -> bool {
     let width = ui.available_width();
+    apple_segmented_w(ui, salt, options, selected, width)
+}
+
+fn apple_segmented_w(ui: &mut egui::Ui, salt: &str, options: &[&str], selected: &mut usize, width: f32) -> bool {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
     let painter = ui.painter().clone();
     painter.rect_filled(rect, 9.0, Color32::from_rgb(15, 17, 23));

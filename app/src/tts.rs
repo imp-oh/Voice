@@ -1,4 +1,4 @@
-//! Own code: CosyVoice2 speech sidecar session (stdio JSON lines, started lazily on first speak).
+//! Own code: speech sidecar session (CosyVoice2 or Kokoro; stdio JSON lines, started lazily on first speak).
 //!
 //! Requests are forwarded to `asr/tts_worker.py`; streamed audio chunks come back through
 //! `UiEvent::TtsChunk` and are fed to the playback thread. A newer request or `Cancel`
@@ -19,6 +19,7 @@ use crate::bus::{UiEvent, WorkerState};
 pub struct TtsConfig {
     pub python: PathBuf,
     pub script: PathBuf,
+    pub engine: String,
     pub model_dir: PathBuf,
     pub cosyvoice_root: Option<PathBuf>,
     pub log_path: Option<PathBuf>,
@@ -28,7 +29,7 @@ pub struct TtsConfig {
 
 #[derive(Debug)]
 pub enum TtsMsg {
-    Speak { id: u64, text: String, speed: f32, style: String },
+    Speak { id: u64, text: String, speed: f32, style: String, voice: String },
     Cancel,
     Shutdown,
 }
@@ -44,15 +45,17 @@ fn run_session(gen: u64, cfg: TtsConfig, rx: Receiver<TtsMsg>, ui_tx: Sender<UiE
     let _ = ui_tx.send(UiEvent::TtsWorker { gen, state: WorkerState::Loading });
 
     let mut cmd = Command::new(&cfg.python);
-    cmd.arg(&cfg.script).arg("--model").arg(&cfg.model_dir);
-    if let Some(root) = &cfg.cosyvoice_root {
-        cmd.arg("--cosyvoice-root").arg(root);
-    }
-    if let Some(pw) = &cfg.prompt_wav {
-        cmd.arg("--prompt-wav").arg(pw);
-    }
-    if !cfg.prompt_text.is_empty() {
-        cmd.arg("--prompt-text").arg(&cfg.prompt_text);
+    cmd.arg(&cfg.script).arg("--engine").arg(&cfg.engine).arg("--model").arg(&cfg.model_dir);
+    if cfg.engine == "cosyvoice2" {
+        if let Some(root) = &cfg.cosyvoice_root {
+            cmd.arg("--cosyvoice-root").arg(root);
+        }
+        if let Some(pw) = &cfg.prompt_wav {
+            cmd.arg("--prompt-wav").arg(pw);
+        }
+        if !cfg.prompt_text.is_empty() {
+            cmd.arg("--prompt-text").arg(&cfg.prompt_text);
+        }
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
@@ -165,8 +168,8 @@ fn run_session(gen: u64, cfg: TtsConfig, rx: Receiver<TtsMsg>, ui_tx: Sender<UiE
     // writer loop
     loop {
         match rx.recv() {
-            Ok(TtsMsg::Speak { id, text, speed, style }) => {
-                let line = serde_json::json!({"type": "tts", "id": id, "text": text, "speed": speed, "style": style}).to_string();
+            Ok(TtsMsg::Speak { id, text, speed, style, voice }) => {
+                let line = serde_json::json!({"type": "tts", "id": id, "text": text, "speed": speed, "style": style, "voice": voice}).to_string();
                 if writeln!(writer, "{line}").and_then(|_| writer.flush()).is_err() {
                     let _ = ui_tx.send(UiEvent::TtsWorker {
                         gen,
