@@ -39,6 +39,12 @@ pub const DEFAULT_COMMIT: &[(&str, u32, u32)] = &[
     ("Alt+Shift+Enter", MOD_ALT_VAL | MOD_SHIFT_VAL, VK_RETURN_VAL),
     ("Ctrl+Alt+Shift+Enter", MOD_CONTROL_VAL | MOD_ALT_VAL | MOD_SHIFT_VAL, VK_RETURN_VAL),
 ];
+pub const DEFAULT_SPEAK: &[(&str, u32, u32)] = &[
+    ("Ctrl+Alt+R", MOD_CONTROL_VAL | MOD_ALT_VAL, 0x52),
+    ("Ctrl+Shift+R", MOD_CONTROL_VAL | MOD_SHIFT_VAL, 0x52),
+    ("Alt+Shift+R", MOD_ALT_VAL | MOD_SHIFT_VAL, 0x52),
+    ("Ctrl+Alt+Shift+R", MOD_CONTROL_VAL | MOD_ALT_VAL | MOD_SHIFT_VAL, 0x52),
+];
 
 #[derive(Clone, Debug)]
 pub struct HotkeyBinding {
@@ -52,14 +58,17 @@ pub struct HotkeyBinding {
 pub struct HotkeyConfig {
     pub toggle: HotkeyBinding,
     pub commit: HotkeyBinding,
+    pub speak: HotkeyBinding,
 }
 
 pub fn initial_hotkey_config() -> HotkeyConfig {
     let (tl, tm, tv) = DEFAULT_TOGGLE[0];
     let (cl, cm, cv) = DEFAULT_COMMIT[0];
+    let (sl, sm, sv) = DEFAULT_SPEAK[0];
     HotkeyConfig {
         toggle: HotkeyBinding { enabled: true, label: tl.to_string(), mods: tm, vk: tv },
         commit: HotkeyBinding { enabled: true, label: cl.to_string(), mods: cm, vk: cv },
+        speak: HotkeyBinding { enabled: true, label: sl.to_string(), mods: sm, vk: sv },
     }
 }
 
@@ -164,15 +173,23 @@ pub fn text_to_scan_events(text: &str) -> Vec<(u16, u32)> {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use windows_sys::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateEllipticRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
     };
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+        SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_UNICODETEXT: u32 = 13;
     use windows_sys::Win32::System::Threading::{
         AttachThreadInput, CreateEventW, GetCurrentProcessId, GetCurrentThreadId, ResetEvent, INFINITE,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, SendInput, SetFocus, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, VK_RETURN,
+        GetAsyncKeyState, keybd_event, MapVirtualKeyW, RegisterHotKey, SendInput, SetFocus, UnregisterHotKey, INPUT,
+        INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, VK_RETURN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
@@ -366,6 +383,7 @@ mod imp {
         use std::sync::{Arc, Mutex};
         const HOTKEY_TOGGLE_ID: i32 = 0xB001;
         const HOTKEY_COMMIT_ID: i32 = 0xB002;
+        const HOTKEY_SPEAK_ID: i32 = 0xB003;
 
         let pending = Arc::new(Mutex::new(Some(initial)));
         let wake = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
@@ -373,7 +391,7 @@ mod imp {
         let pending_thread = pending.clone();
         let _ = std::thread::Builder::new().name("global-hotkey".into()).spawn(move || unsafe {
             let wake_handle = wake_addr as HANDLE;
-            let mut reg = [false, false];
+            let mut reg = [false; 3];
             loop {
                 let cfg = pending_thread.lock().ok().and_then(|mut g| g.take());
                 if let Some(cfg) = cfg {
@@ -381,6 +399,7 @@ mod imp {
                     let specs = [
                         (HotkeyKind::Toggle, HOTKEY_TOGGLE_ID, 0usize, &cfg.toggle),
                         (HotkeyKind::Commit, HOTKEY_COMMIT_ID, 1usize, &cfg.commit),
+                        (HotkeyKind::Speak, HOTKEY_SPEAK_ID, 2usize, &cfg.speak),
                     ];
                     for (kind, id, slot, b) in specs {
                         if reg[slot] {
@@ -425,12 +444,96 @@ mod imp {
                             let _ = ui_tx.send(UiEvent::HotkeyToggle);
                         } else if msg.wParam == HOTKEY_COMMIT_ID as usize {
                             let _ = ui_tx.send(UiEvent::HotkeyCommit);
+                        } else if msg.wParam == HOTKEY_SPEAK_ID as usize {
+                            let _ = ui_tx.send(UiEvent::HotkeySpeak);
                         }
                     }
                 }
             }
         });
         HotkeyController { wake: wake_addr, pending }
+    }
+
+    /// Clipboard sequence number: changes whenever any application writes the clipboard.
+    pub fn clipboard_seq() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    /// Read the clipboard as plain Unicode text.
+    pub fn get_clipboard_text() -> Option<String> {
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let mut out = None;
+            let h = GetClipboardData(CF_UNICODETEXT as u32);
+            if !h.is_null() {
+                let ptr = GlobalLock(h) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 && len < 4_000_000 {
+                        len += 1;
+                    }
+                    out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)));
+                    let _ = GlobalUnlock(h);
+                }
+            }
+            let _ = CloseClipboard();
+            out
+        }
+    }
+
+    /// Replace the clipboard with plain Unicode text.
+    pub fn set_clipboard_text(text: &str) -> bool {
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return false;
+            }
+            let _ = EmptyClipboard();
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let h = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+            let mut ok = false;
+            if !h.is_null() {
+                let ptr = GlobalLock(h) as *mut u16;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                    let _ = GlobalUnlock(h);
+                    ok = !SetClipboardData(CF_UNICODETEXT as u32, h).is_null();
+                }
+                if !ok {
+                    let _ = GlobalFree(h);
+                }
+            }
+            let _ = CloseClipboard();
+            ok
+        }
+    }
+
+    /// Send Ctrl+C to the foreground window using scan-code input (so the selected text lands
+    /// in the clipboard for capture).
+    pub fn send_copy_shortcut() {
+        unsafe {
+            // paced legacy keybd_event chord (proven to reach rich edit / text controls)
+            for (vk, up) in [(0x11u8, false), (0x43, false), (0x43, true), (0x11, true)] {
+                let scan = MapVirtualKeyW(vk as u32, 0) as u8;
+                keybd_event(vk, scan, if up { 2 } else { 0 }, 0);
+                std::thread::sleep(std::time::Duration::from_millis(28));
+            }
+        }
+    }
+
+    /// Wait until the user has released the speak-hotkey modifiers (Ctrl/Alt/Shift/R), so our
+    /// synthetic Ctrl+C is not clobbered by the tail of the hotkey chord still being held down.
+    pub fn wait_hotkey_released() {
+        unsafe {
+            let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+            for _ in 0..30 {
+                if !down(0x11) && !down(0x12) && !down(0x10) && !down(0x52) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
 
     /// Foreground window handle (saved while recording a new hotkey).
@@ -532,7 +635,11 @@ mod imp {
     }
 
     pub fn spawn_hotkey_controller(ui_tx: Sender<UiEvent>, initial: HotkeyConfig) -> HotkeyController {
-        for (kind, b) in [(HotkeyKind::Toggle, &initial.toggle), (HotkeyKind::Commit, &initial.commit)] {
+        for (kind, b) in [
+            (HotkeyKind::Toggle, &initial.toggle),
+            (HotkeyKind::Commit, &initial.commit),
+            (HotkeyKind::Speak, &initial.speak),
+        ] {
             let _ = ui_tx.send(UiEvent::HotkeyStatus {
                 kind,
                 ok: false,
@@ -542,6 +649,22 @@ mod imp {
         }
         HotkeyController {}
     }
+
+    pub fn wait_hotkey_released() {}
+
+    pub fn clipboard_seq() -> u32 {
+        0
+    }
+
+    pub fn get_clipboard_text() -> Option<String> {
+        None
+    }
+
+    pub fn set_clipboard_text(_text: &str) -> bool {
+        false
+    }
+
+    pub fn send_copy_shortcut() {}
 
     pub fn foreground_window() -> isize {
         0
@@ -565,8 +688,9 @@ mod imp {
 }
 
 pub use imp::{
-    cursor_pos, ensure_no_activate, focus_window, foreground_window, inject_text, make_no_activate, move_window,
-    restore_foreground, set_pill_region, spawn_hotkey_controller, window_pos,
+    clipboard_seq, cursor_pos, ensure_no_activate, focus_window, foreground_window, get_clipboard_text,
+    inject_text, make_no_activate, move_window, restore_foreground, send_copy_shortcut, set_clipboard_text,
+    set_pill_region, spawn_hotkey_controller, wait_hotkey_released, window_pos,
 };
 
 #[cfg(test)]

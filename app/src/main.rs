@@ -5,8 +5,10 @@ mod asr;
 mod audio;
 mod bus;
 mod pipeline;
+mod playback;
 mod protocol;
 mod resample;
+mod tts;
 mod vad;
 mod wav;
 mod win;
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::asr::WorkerConfig;
 use crate::bus::AudioMsg;
+use crate::tts::TtsConfig;
 use crate::resample::Resampler;
 use crate::vad::{Vad, VadEvent, SAMPLE_RATE};
 
@@ -34,6 +37,7 @@ struct Cli {
     ui_dump: Option<PathBuf>,
     app_log: Option<PathBuf>,
     no_inject: bool,
+    tts_model: Option<PathBuf>,
 }
 
 fn parse_cli(args: Vec<String>) -> Cli {
@@ -68,6 +72,7 @@ fn parse_cli(args: Vec<String>) -> Cli {
             "--ui-dump" => cli.ui_dump = take_value(&args, &mut i).map(PathBuf::from),
             "--app-log" => cli.app_log = take_value(&args, &mut i).map(PathBuf::from),
             "--no-inject" => cli.no_inject = true,
+            "--tts-model" => cli.tts_model = take_value(&args, &mut i).map(PathBuf::from),
             other => eprintln!("[voice-studio] 忽略未知参数：{other}"),
         }
         i += 1;
@@ -115,6 +120,24 @@ fn resolve_python(root: &Path) -> PathBuf {
         return unix;
     }
     PathBuf::from("python")
+}
+
+/// Python interpreter for the CosyVoice2 sidecar: dedicated `.venv-tts`, env override, then `.venv`.
+fn resolve_tts_python(root: &Path) -> PathBuf {
+    if let Ok(p) = std::env::var("VOICE_STUDIO_TTS_PYTHON") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let win = root.join(".venv-tts").join("Scripts").join("python.exe");
+    if win.is_file() {
+        return win;
+    }
+    let unix = root.join(".venv-tts").join("bin").join("python");
+    if unix.is_file() {
+        return unix;
+    }
+    resolve_python(root)
 }
 
 fn print_devices() {
@@ -317,6 +340,26 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         .model
         .or(saved_model)
         .unwrap_or_else(|| root.join("models").join("Qwen3-ASR-1.7B"));
+    // CosyVoice2 read-aloud model directory: --tts-model, saved config key, then the default.
+    let saved_tts_model = std::fs::read_to_string(&config_file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("tts_model_dir").and_then(|m| m.as_str()).map(PathBuf::from))
+        .filter(|p| p.join("cosyvoice2.yaml").is_file());
+    let tts_model_dir = cli
+        .tts_model
+        .or(saved_tts_model)
+        .unwrap_or_else(|| root.join("models").join("CosyVoice2-0.5B"));
+    let cosyvoice_root = root.join("tts").join("CosyVoice");
+    let tts_cfg = TtsConfig {
+        python: resolve_tts_python(&root),
+        script: root.join("asr").join("tts_worker.py"),
+        model_dir: tts_model_dir,
+        cosyvoice_root: Some(cosyvoice_root.clone()),
+        log_path: Some(root.join("logs").join("tts-worker.log")),
+        prompt_wav: Some(cosyvoice_root.join("asset").join("zero_shot_prompt.wav")),
+        prompt_text: "希望你以后能够做的比我还好呦。".to_string(),
+    };
     let python = resolve_python(&root);
     let worker_log = cli.worker_log.or_else(|| Some(root.join("logs").join("asr-worker.log")));
     let app_log = cli.app_log.or_else(|| Some(root.join("logs").join("app.log")));
@@ -327,6 +370,7 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         app_log,
         config_file: Some(config_file),
         no_inject: cli.no_inject,
+        tts: tts_cfg,
         worker: WorkerConfig {
             python,
             script: root.join("asr").join("asr_worker.py"),

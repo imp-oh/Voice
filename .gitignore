@@ -16,3 +16,7 @@ __pycache__/
 # 打包产物与本地配置
 /dist/
 /.voice-studio.json
+
+# CosyVoice2 朗读组件（第三方源码 + 独立虚拟环境，用 scripts/setup-tts.ps1 安装）
+/tts/CosyVoice/
+/.venv-tts/

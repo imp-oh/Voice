@@ -15,6 +15,8 @@ use crate::asr::{self, WorkerConfig};
 use crate::audio;
 use crate::bus::*;
 use crate::pipeline;
+use crate::playback;
+use crate::tts::{self, TtsConfig, TtsMsg};
 use crate::win;
 
 pub const COLLAPSED_W: f32 = 540.0;
@@ -26,8 +28,10 @@ const CARD_TOP_GAP: f32 = 10.0;
 const HISTORY_LIST_H: f32 = 236.0;
 const HISTORY_FOOTER_H: f32 = 22.0;
 const HISTORY_TOTAL_H: f32 = 376.0; // 84 pill + 10 gap + 246 list + 4 + 22 footer + 10 bottom
-const SETTINGS_BODY_H: f32 = 456.0;
-const SETTINGS_TOTAL_H: f32 = 560.0; // 84 pill + 10 gap + 456 body + 10 bottom
+const SETTINGS_BODY_H: f32 = 528.0;
+const SETTINGS_TOTAL_H: f32 = 632.0; // 84 pill + 10 gap + 528 body + 10 bottom
+const SPEAK_BODY_H: f32 = 150.0;
+const SPEAK_TOTAL_H: f32 = 254.0; // 84 pill + 10 gap + 150 body + 10 bottom
 
 const WINDOW_BG: Color32 = Color32::from_rgb(11, 12, 16);
 const PILL_BG: Color32 = Color32::from_rgb(23, 25, 31);
@@ -64,6 +68,7 @@ pub struct AppSettings {
     pub app_log: Option<PathBuf>,
     pub config_file: Option<PathBuf>,
     pub no_inject: bool,
+    pub tts: TtsConfig,
     pub worker: WorkerConfig,
 }
 
@@ -71,6 +76,16 @@ pub struct AppSettings {
 enum Panel {
     History,
     Settings,
+    Speak,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SpeakState {
+    Idle,
+    Loading,
+    Speaking,
+    Done,
+    Stopped,
 }
 
 #[derive(Clone)]
@@ -147,6 +162,19 @@ pub struct VoiceApp {
     capturing_hotkey: Option<HotkeyKind>,
     capture_hint: Option<String>,
     capture_prev_fg: isize,
+    hotkey_speak_auto_fallback: bool,
+    hotkey_speak_fallback_idx: usize,
+    hotkey_speak_ok: bool,
+    hotkey_speak_detail: String,
+    // read-aloud (CosyVoice2 sidecar + cpal playback)
+    tts_gen: u64,
+    tts_started: bool,
+    tts_tx: Option<Sender<TtsMsg>>,
+    tts_status: Status,
+    playback: Option<playback::PlaybackHandle>,
+    speak_id: u64,
+    speak_text: String,
+    speak_state: SpeakState,
     // dictation
     dictation_enabled: bool,
     auto_enter: bool,
@@ -237,6 +265,18 @@ impl VoiceApp {
             capturing_hotkey: None,
             capture_hint: None,
             capture_prev_fg: 0,
+            hotkey_speak_auto_fallback: true,
+            hotkey_speak_fallback_idx: 0,
+            hotkey_speak_ok: false,
+            hotkey_speak_detail: String::new(),
+            tts_gen: 1,
+            tts_started: false,
+            tts_tx: None,
+            tts_status: Status::Loading,
+            playback: None,
+            speak_id: 0,
+            speak_text: String::new(),
+            speak_state: SpeakState::Idle,
             dictation_enabled: true,
             auto_enter: false,
             append_space: false,
@@ -401,6 +441,95 @@ impl VoiceApp {
                 self.log_app("hotkey commit");
                 self.commit_interim();
             }
+            UiEvent::HotkeySpeak => {
+                self.log_app("hotkey speak");
+                self.capture_selection_for_speak();
+            }
+            UiEvent::SpeakText { text, source } => match text.filter(|t| !t.trim().is_empty()) {
+                Some(t) => {
+                    self.log_app(&format!("speak text captured source={source} chars={}", t.chars().count()));
+                    self.begin_speak(t, &source);
+                }
+                None => {
+                    self.log_app(&format!("speak capture empty (source={source})"));
+                    self.set_banner("没有选中文字，剪贴板也是空的");
+                }
+            },
+            UiEvent::TtsWorker { gen, state } => {
+                if gen != self.tts_gen {
+                    self.log_app(&format!("stale tts worker event gen={gen} ignored (current={})", self.tts_gen));
+                    return;
+                }
+                match state {
+                    WorkerState::Loading => {
+                        self.tts_status = Status::Loading;
+                        self.log_app("tts worker loading");
+                    }
+                    WorkerState::Ready { device, load_s, .. } => {
+                        self.log_app(&format!("tts worker ready device={device} load_s={load_s:.2}"));
+                        self.tts_status = Status::Ready { device, load_s };
+                        if self.speak_state == SpeakState::Loading {
+                            self.speak_state = SpeakState::Speaking;
+                        }
+                    }
+                    WorkerState::Failed(e) => {
+                        self.log_app(&format!("tts worker failed error={e:?}"));
+                        self.tts_status = Status::Failed(e.clone());
+                        self.set_banner(format!("语音播报模型加载失败：{e}"));
+                        if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
+                            self.speak_state = SpeakState::Stopped;
+                        }
+                        if let Some(pb) = &self.playback {
+                            pb.stop();
+                        }
+                    }
+                    WorkerState::Exited(e) => {
+                        self.log_app(&format!("tts worker exited detail={e:?}"));
+                        self.tts_status = Status::Exited(e.clone());
+                        if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
+                            self.speak_state = SpeakState::Stopped;
+                        }
+                        self.tts_started = false;
+                        self.tts_tx = None;
+                    }
+                }
+            }
+            UiEvent::TtsChunk { id, sample_rate, samples } => {
+                if id == self.speak_id && matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
+                    if self.speak_state == SpeakState::Loading {
+                        self.speak_state = SpeakState::Speaking;
+                    }
+                    if let Some(pb) = &self.playback {
+                        pb.play(id, sample_rate, samples);
+                    }
+                }
+            }
+            UiEvent::TtsDone { id, elapsed_ms, audio_s, first_ms } => {
+                if id == self.speak_id {
+                    self.log_app(&format!(
+                        "tts done id={id} first_ms={first_ms} elapsed_ms={elapsed_ms:.0} audio_s={audio_s:.2}"
+                    ));
+                    if let Some(pb) = &self.playback {
+                        pb.end(id);
+                    }
+                }
+            }
+            UiEvent::TtsError { id, error } => {
+                self.log_app(&format!("tts error id={id:?} error={error:?}"));
+                if id.map(|x| x == self.speak_id).unwrap_or(true) {
+                    self.set_banner(format!("语音合成失败：{error}"));
+                    self.speak_state = SpeakState::Stopped;
+                    if let Some(pb) = &self.playback {
+                        pb.stop();
+                    }
+                }
+            }
+            UiEvent::SpeakFinished { id } => {
+                if id == self.speak_id && self.speak_state == SpeakState::Speaking {
+                    self.speak_state = SpeakState::Done;
+                    self.log_app(&format!("speech finished id={id}"));
+                }
+            }
             UiEvent::ModelDirPicked(picked) => {
                 self.picking_model = false;
                 match picked {
@@ -461,6 +590,27 @@ impl VoiceApp {
                             self.log_app(&format!("commit hotkey fallback -> {label}"));
                         }
                     }
+                    HotkeyKind::Speak => {
+                        let quiet = detail == "已关闭";
+                        self.hotkey_speak_ok = ok;
+                        self.hotkey_speak_detail = detail;
+                        if ok {
+                            self.hotkey_speak_auto_fallback = false;
+                        } else if !quiet
+                            && self.capturing_hotkey.is_none()
+                            && self.hotkey_cfg.speak.enabled
+                            && self.hotkey_speak_auto_fallback
+                            && self.hotkey_speak_fallback_idx + 1 < win::DEFAULT_SPEAK.len()
+                        {
+                            self.hotkey_speak_fallback_idx += 1;
+                            let (label, mods, vk) = win::DEFAULT_SPEAK[self.hotkey_speak_fallback_idx];
+                            self.hotkey_cfg.speak.label = label.to_string();
+                            self.hotkey_cfg.speak.mods = mods;
+                            self.hotkey_cfg.speak.vk = vk;
+                            self.hotkey.update(self.hotkey_cfg.clone());
+                            self.log_app(&format!("speak hotkey fallback -> {label}"));
+                        }
+                    }
                 }
             }
         }
@@ -502,6 +652,106 @@ impl VoiceApp {
                 self.set_banner(format!("注入失败：{e}"));
             }
         }
+    }
+
+    /// Speak hotkey: copy the current selection with a simulated Ctrl+C (restoring the user's
+    /// clipboard afterwards); fall back to the existing clipboard text when nothing was selected.
+    fn capture_selection_for_speak(&mut self) {
+        if let Some(h) = self.hwnd {
+            if win::foreground_window() == h {
+                self.log_app("speak skipped: foreground is this app (own window)");
+                self.set_banner("请先把光标放到要朗读的文字上");
+                return;
+            }
+        }
+        let tx = self.ui_tx.clone();
+        let _ = std::thread::Builder::new().name("speak-capture".into()).spawn(move || {
+            win::wait_hotkey_released();
+            let old = win::get_clipboard_text();
+            let old_seq = win::clipboard_seq();
+            win::send_copy_shortcut();
+            std::thread::sleep(Duration::from_millis(170));
+            let new_seq = win::clipboard_seq();
+            let cur = win::get_clipboard_text();
+            let (text, source) = if new_seq != old_seq {
+                if let Some(o) = old.as_deref() {
+                    let _ = win::set_clipboard_text(o);
+                }
+                match cur.filter(|s| !s.trim().is_empty()) {
+                    Some(t) => (Some(t), "selection"),
+                    None => (old.clone().filter(|s| !s.trim().is_empty()), "clipboard"),
+                }
+            } else {
+                (old.clone().filter(|s| !s.trim().is_empty()), "clipboard")
+            };
+            let _ = tx.send(UiEvent::SpeakText { text, source: source.to_string() });
+        });
+    }
+
+    fn ensure_tts_worker(&mut self) {
+        if self.tts_started {
+            return;
+        }
+        self.tts_started = true;
+        self.tts_tx = None;
+        let (tx, rx) = mpsc::channel();
+        self.tts_tx = Some(tx);
+        let gen = self.tts_gen;
+        self.tts_status = Status::Loading;
+        tts::spawn_tts_thread(gen, self.settings.tts.clone(), rx, self.ui_tx.clone());
+        self.log_app(&format!("tts worker spawn gen={gen} model={}", self.settings.tts.model_dir.display()));
+    }
+
+    fn begin_speak(&mut self, text: String, source: &str) {
+        let mut text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if text.chars().count() > 2000 {
+            text = text.chars().take(2000).collect();
+            text.push('…');
+        }
+        self.ensure_tts_worker();
+        if self.playback.is_none() {
+            match playback::spawn_playback(self.ui_tx.clone()) {
+                Ok(pb) => self.playback = Some(pb),
+                Err(e) => {
+                    self.log_app(&format!("playback open failed: {e}"));
+                    self.set_banner(e);
+                    return;
+                }
+            }
+        }
+        self.speak_id += 1;
+        let id = self.speak_id;
+        self.speak_text = text.clone();
+        self.speak_state = SpeakState::Loading;
+        self.panel = Some(Panel::Speak);
+        if let Some(pb) = &self.playback {
+            pb.stop();
+        }
+        if let Some(tx) = &self.tts_tx {
+            let _ = tx.send(TtsMsg::Speak { id, text: text.clone(), speed: 1.0 });
+        }
+        let preview: String = text.chars().take(24).collect();
+        self.log_app(&format!(
+            "speak start id={id} source={source} chars={} text={:?}",
+            text.chars().count(),
+            preview
+        ));
+    }
+
+    fn stop_speak(&mut self, why: &str) {
+        if let Some(tx) = &self.tts_tx {
+            let _ = tx.send(TtsMsg::Cancel);
+        }
+        if let Some(pb) = &self.playback {
+            pb.stop();
+        }
+        if self.speak_state != SpeakState::Idle {
+            self.speak_state = SpeakState::Stopped;
+        }
+        self.log_app(&format!("speak stop ({why})"));
     }
 
     fn begin_hotkey_capture(&mut self, kind: HotkeyKind) {
@@ -685,6 +935,7 @@ impl VoiceApp {
             None => COLLAPSED_H,
             Some(Panel::History) => HISTORY_TOTAL_H,
             Some(Panel::Settings) => SETTINGS_TOTAL_H,
+            Some(Panel::Speak) => SPEAK_TOTAL_H,
         }
     }
 
@@ -699,6 +950,7 @@ impl VoiceApp {
             None => "none",
             Some(Panel::History) => "history",
             Some(Panel::Settings) => "settings",
+            Some(Panel::Speak) => "speak",
         };
         let mut lines = Vec::new();
         lines.push("app=voice-studio".to_string());
@@ -840,12 +1092,83 @@ impl VoiceApp {
         }
     }
 
+    fn draw_speak_panel(&mut self, ui: &mut egui::Ui) {
+        let mut do_close = false;
+        let mut do_stop = false;
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+        let width = ui.available_width();
+        let text_h = 84.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, text_h), Sense::hover());
+        ui.painter().rect_filled(rect, 12.0, SF_GROUP);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(Vec2::new(14.0, 9.0)))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("speak_text")
+            .max_height(text_h - 18.0)
+            .auto_shrink([false, false])
+            .stick_to_bottom(false)
+            .show(&mut child, |ui| {
+                if self.speak_text.is_empty() {
+                    ui.label(RichText::new("（没有可朗读的文字）").size(13.0).color(SF_TERTIARY));
+                } else {
+                    ui.label(RichText::new(&self.speak_text).size(13.5).color(SF_LABEL));
+                }
+            });
+        ui.add_space(8.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 26.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add_space(2.0);
+                let n = self.speak_text.chars().count();
+                let (st, sc) = match self.speak_state {
+                    SpeakState::Idle => ("待机".to_string(), SF_SECONDARY),
+                    SpeakState::Loading => {
+                        if matches!(&self.tts_status, Status::Failed(e) if e.contains("加载")) {
+                            ("语音模型加载失败".to_string(), SF_RED)
+                        } else if matches!(self.tts_status, Status::Ready { .. }) {
+                            (format!("朗读中 · {n} 字"), ORANGE)
+                        } else {
+                            ("语音模型加载中…".to_string(), SF_SECONDARY)
+                        }
+                    }
+                    SpeakState::Speaking => (format!("朗读中 · {n} 字"), ORANGE),
+                    SpeakState::Done => (format!("朗读完成 · {n} 字"), SF_SWITCH_ON),
+                    SpeakState::Stopped => ("已停止".to_string(), SF_SECONDARY),
+                };
+                ui.label(RichText::new(st).size(11.5).color(sc));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let busy = matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking);
+                    if busy {
+                        if ui.add(apple_button("停止朗读", true)).clicked() {
+                            do_stop = true;
+                        }
+                    } else if ui.add(apple_button("关闭", false)).clicked() {
+                        do_close = true;
+                    }
+                });
+            },
+        );
+        if do_stop {
+            self.stop_speak("button");
+        }
+        if do_close {
+            self.panel = None;
+            self.log_app("panel -> None");
+        }
+    }
+
     fn draw_settings_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut do_refresh = false;
         let mut do_quit = false;
         let mut toggle_hotkey_to: Option<bool> = None;
         let mut toggle_commit_to: Option<bool> = None;
+        let mut toggle_speak_to: Option<bool> = None;
         let mut focus_capture: Option<HotkeyKind> = None;
         let mut do_pick_model = false;
         ui.set_width(ui.available_width());
@@ -898,6 +1221,14 @@ impl VoiceApp {
                             self.hotkey_cfg.commit.enabled = true;
                             self.hotkey_commit_auto_fallback = false;
                             self.hotkey_commit_detail = String::new();
+                        }
+                        HotkeyKind::Speak => {
+                            self.hotkey_cfg.speak.label = label.clone();
+                            self.hotkey_cfg.speak.mods = mods;
+                            self.hotkey_cfg.speak.vk = vk;
+                            self.hotkey_cfg.speak.enabled = true;
+                            self.hotkey_speak_auto_fallback = false;
+                            self.hotkey_speak_detail = String::new();
                         }
                     }
                     ui.memory_mut(|m| m.surrender_focus(id));
@@ -987,7 +1318,7 @@ impl VoiceApp {
 
         // Group 3 — global hotkeys: click a field and press your own combo (no dropdowns)
         settings_header(ui, "全局热键", false);
-        settings_group(ui, 147.0, |ui| {
+        settings_group(ui, 221.0, |ui| {
             settings_row(ui, 36.0, |ui| {
                 let before = self.hotkey_cfg.toggle.enabled;
                 ui.label(RichText::new("开始/停止热键").size(13.0).color(SF_LABEL));
@@ -1061,6 +1392,43 @@ impl VoiceApp {
                     ui.label(RichText::new(st).size(12.0).color(sc));
                 });
             });
+            settings_separator(ui);
+            settings_row(ui, 36.0, |ui| {
+                let before = self.hotkey_cfg.speak.enabled;
+                ui.label(RichText::new("朗读热键").size(13.0).color(SF_LABEL));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let _ = apple_toggle(ui, "hotkey_speak", &mut self.hotkey_cfg.speak.enabled);
+                });
+                if before != self.hotkey_cfg.speak.enabled {
+                    toggle_speak_to = Some(self.hotkey_cfg.speak.enabled);
+                }
+            });
+            settings_separator(ui);
+            settings_row(ui, 36.0, |ui| {
+                ui.label(RichText::new("朗读快捷键").size(13.0).color(SF_LABEL));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let capturing = self.capturing_hotkey == Some(HotkeyKind::Speak);
+                    let resp = hotkey_field(
+                        ui,
+                        HotkeyKind::Speak,
+                        capturing,
+                        &self.hotkey_cfg.speak.label,
+                        self.hotkey_cfg.speak.enabled,
+                    );
+                    if resp.clicked() {
+                        focus_capture = Some(HotkeyKind::Speak);
+                    }
+                    ui.add_space(8.0);
+                    let (st, sc) = hotkey_status(
+                        capturing,
+                        &self.capture_hint,
+                        self.hotkey_cfg.speak.enabled,
+                        self.hotkey_speak_ok,
+                        &self.hotkey_speak_detail,
+                    );
+                    ui.label(RichText::new(st).size(12.0).color(sc));
+                });
+            });
         });
 
         // Footer — status line on the left, destructive quit on the right
@@ -1120,6 +1488,12 @@ impl VoiceApp {
             self.hotkey_commit_detail = String::new();
             self.hotkey.update(self.hotkey_cfg.clone());
             self.log_app(&format!("commit hotkey toggle enabled={on} label={}", self.hotkey_cfg.commit.label));
+        }
+        if let Some(on) = toggle_speak_to {
+            self.hotkey_speak_auto_fallback = on;
+            self.hotkey_speak_detail = String::new();
+            self.hotkey.update(self.hotkey_cfg.clone());
+            self.log_app(&format!("speak hotkey toggle enabled={on} label={}", self.hotkey_cfg.speak.label));
         }
         if do_quit {
             self.log_app("quit requested from settings panel");
@@ -1365,6 +1739,13 @@ impl VoiceApp {
                     |ui| self.draw_settings_panel(ui),
                 );
             }
+            Some(Panel::Speak) => {
+                let body_rect = Rect::from_min_size(Pos2::new(body_x, body_y), Vec2::new(body_w, SPEAK_BODY_H));
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)),
+                    |ui| self.draw_speak_panel(ui),
+                );
+            }
             None => {}
         }
 
@@ -1456,6 +1837,12 @@ impl eframe::App for VoiceApp {
         }
         self.stream = None;
         self.log_app("exit");
+        if let Some(tx) = self.tts_tx.take() {
+            let _ = tx.send(TtsMsg::Shutdown);
+        }
+        if let Some(pb) = &self.playback {
+            pb.stop();
+        }
         let (lock, cv) = &*self.slot;
         if let Ok(mut s) = lock.lock() {
             s.stop_gen = self.worker_gen;
@@ -1680,6 +2067,7 @@ fn hotkey_field_id(kind: HotkeyKind) -> egui::Id {
         match kind {
             HotkeyKind::Toggle => "toggle",
             HotkeyKind::Commit => "commit",
+            HotkeyKind::Speak => "speak",
         },
     ))
 }

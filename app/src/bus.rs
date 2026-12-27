@@ -79,14 +79,26 @@ pub enum UiEvent {
     HotkeyToggle,
     /// Commit hotkey was pressed: fill the current interim text into the focused input now.
     HotkeyCommit,
+    /// Speak hotkey was pressed: read the selected text aloud.
+    HotkeySpeak,
+    /// Text captured for read-aloud (selection copied via Ctrl+C, or clipboard fallback).
+    SpeakText { text: Option<String>, source: String },
     /// Result of trying to register a global hotkey.
     HotkeyStatus { kind: HotkeyKind, ok: bool, label: String, detail: String },
     /// Folder picker returned for the model directory (None = cancelled).
     ModelDirPicked(Option<String>),
+    // ---- speech (TTS) sidecar + playback ----
+    TtsWorker { gen: u64, state: WorkerState },
+    TtsChunk { id: u64, sample_rate: u32, samples: Vec<f32> },
+    TtsDone { id: u64, elapsed_ms: f64, audio_s: f64, first_ms: u64 },
+    TtsError { id: Option<u64>, error: String },
+    /// Playback drained the utterance completely.
+    SpeakFinished { id: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyKind {
     Toggle,
     Commit,
+    Speak,
 }

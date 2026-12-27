@@ -27,7 +27,9 @@
 - **全局快捷键（可自行按键录制）**：
   - 开始/停止聆听：默认 `Ctrl+Alt+Space`，若被占用自动回退（本机回退为 `Ctrl+Shift+Space`）；
   - 预交上屏：默认 `Ctrl+Alt+Enter`，聆听中随时把当前 interim 文字立刻填入光标处，该句定稿后不再重复注入。
+  - 朗读选中文字：默认 `Ctrl+Alt+R`，把当前选中的文字（或剪贴板文本）送去语音播报。
   - 设置里的两个快捷键字段直接点击后**按键盘录制新组合**（需含 Ctrl 或 Alt，Esc 或点别处取消），立即重新注册。
+- **语音播报（朗读选中文字）**：在任意应用选中文字后按朗读热键（默认 `Ctrl+Alt+R`，设置里可开关/按键录制），自动复制选中文本（用模拟 Ctrl+C 抓取并还原原剪贴板；没选中时回退读剪贴板），胶囊展开「朗读条」显示文本与状态，由本地 **CosyVoice2-0.5B** 边车逐块流式合成、边合成边播放；可随时「停止朗读」或再次按热键打断重读。
 - **设置面板**（Apple 风格分组卡片，深色 + 橙色主题）：输入设备选择、模型目录选择（文件夹选择器，保存在 `.voice-studio.json`，选择后立即重启识别进程）、听写模式 / 自动回车 / 句末加空格开关、两个热键开关与录制字段、底部状态与「退出应用」。
 - **v1.0 胶囊与图标**：`icon.svg` 渲染的多尺寸 `icon.ico` 已嵌入 exe，窗口图标同步显示。
 - **离线 & 本地**：模型权重在本地（默认 `models/Qwen3-ASR-1.7B`），不上传任何音频。
@@ -73,7 +75,23 @@ python -m venv --system-site-packages .venv
 3. 按 `Ctrl+Shift+Space`（或点胶囊上的橙色块 / 麦克风）开始聆听，对着麦克风说话。
 4. 停顿约 0.7 秒自动定稿，文字自动输入到光标处并进入消息历史；也可在说话中途按 `Ctrl+Alt+Enter`（预交上屏）立刻把当前文字填入。
 5. 按快捷键或点红色 ✕ 结束本次聆听（应用继续常驻后台）；点绿色键再次开始。
-6. 齿轮打开设置、气泡打开消息面板；退出应用只在设置底部「退出应用」。
+6. **语音播报**：在任意应用选中文字 → 按 `Ctrl+Alt+R` → 胶囊展开朗读条并开始朗读（首次使用会先加载语音模型约 8 秒，之后约 2–3 秒出第一段声音）；朗读中可点「停止朗读」，再次按热键会打断并朗读新选中的内容。
+7. 齿轮打开设置、气泡打开消息面板；退出应用只在设置底部「退出应用」。
+
+## 语音播报（CosyVoice2）环境
+
+朗读组件需要单独准备一次（约 3.8 GB 权重，默认放在 `models/CosyVoice2-0.5B`）：
+
+```powershell
+# 一键：克隆 CosyVoice 源码到 tts/CosyVoice、创建 .venv-tts、安装依赖并下载模型
+.\scripts\setup-tts.ps1
+```
+
+要点（脚本已处理）：
+- 专用虚拟环境 `.venv-tts`（复用系统 CUDA torch 2.7.0）；**transformers 必须固定为 4.51.3 + tokenizers 0.21.4**，否则 CosyVoice2 会出现复读/乱码（这是实测踩到的坑）。
+- 语音边车 `asr/tts_worker.py` 通过 stdio JSON 行协议接收 `tts` 请求并流式返回 24 kHz PCM；Rust 侧由 `app/src/tts.rs` 管理进程、`app/src/playback.rs`（cpal）边收边播。
+- 首次按朗读热键时才懒加载模型（约 7–8 秒），之后常驻；3090 实测首段约 2–3 秒出声、RTF ≈ 0.8–0.9，显存约 2.9 GB，可与 ASR 同卡共存。
+- 模型目录优先级：`--tts-model` > `.voice-studio.json` 的 `tts_model_dir` > `models/CosyVoice2-0.5B`；解释器可用 `VOICE_STUDIO_TTS_PYTHON` 覆盖。
 
 ## 命令行参数
 
@@ -83,6 +101,7 @@ python -m venv --system-site-packages .venv
 | `--wav <文件>` | 回放模式：开始聆听后实时回放该 wav 走同一 VAD/ASR 管线 |
 | `--no-inject` | 演示/截图模式：只识别并显示历史，不向其他窗口注入文字 |
 | `--model <目录>` | 指定模型目录（优先于 `.voice-studio.json` 与默认路径） |
+| `--tts-model <目录>` | 语音播报（CosyVoice2）模型目录（默认 `models/CosyVoice2-0.5B`） |
 | `--worker-log <文件>` | 边车 stderr 日志（默认 `logs/asr-worker.log`） |
 | `--app-log <文件>` | 应用事件日志（默认 `logs/app.log`） |
 | `--ui-dump <文件>` | 启动约 90 帧后输出界面状态文本（调试/验收） |
@@ -130,6 +149,8 @@ cargo run -- --probe-wav ..\asr\samples\asr_zh.wav --capture-out out.wav
 - 默认 `cuda:0`；纯 CPU 机器暂未在 GUI 中提供 device 切换。
 - 蓝牙免提耳麦偶尔出现瞬时 buffer underrun，仅记日志一次，不弹提示。
 - 模型与 Python 环境需自行准备（仓库不包含）。
+- 朗读抓取选中文本依赖前台应用支持 Ctrl+C 复制（常见文本框/浏览器/编辑器均支持）；抓不到时自动回退朗读当前剪贴板文本。
+- 朗读为整句流式合成（CosyVoice2 流式 chunk），极长文本按前端自动切句依次合成；首段需等待约 2–3 秒。
 
 ## 致谢与协议
 
