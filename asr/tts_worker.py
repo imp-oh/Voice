@@ -6,7 +6,7 @@ Engines (`--engine`):
   - kokoro: Kokoro-82M-v1.1-zh, tiny/fast Chinese+English, speaker voices + native speed
 
 Protocol (one JSON object per line):
-  -> {"type":"tts","id":1,"text":"...","speed":1.0,"style":"","voice":""}
+  -> {"type":"tts","id":1,"text":"...","speed":1.0,"style":"","voice":"","ref_wav":"","ref_text":""}
      {"type":"cancel"}            cancel the utterance currently being synthesized
      {"type":"ping"} / {"type":"quit"}
   <- {"type":"ready","model":"...","device":"cuda:0","load_s":3.2,"sample_rate":24000}
@@ -20,6 +20,9 @@ Notes:
   automatically. Examples: "用温柔、亲切的年轻女声说这句话。" / "用低沉、沉稳的男声说这句话。"
 - `voice` selects a Kokoro speaker id (e.g. "zf_001", "zm_009"); ignored by CosyVoice2.
   Kokoro's native speed predictor applies `speed` directly; no WSOLA needed.
+- `ref_wav` (CosyVoice2 only) enables zero-shot voice cloning from a user reference clip
+  (wav/flac/ogg, >=16 kHz, <=30 s). With `ref_text` the speaker embedding is cached via
+  add_zero_shot_spk; without it cross-lingual mode is used. `style` is ignored when cloning.
 - Long text is split into sentence-sized chunks and synthesized one chunk after another, streaming
   every audio chunk immediately, so playback starts after the first short sentence and long
   articles keep playing while later sentences are still being generated.
@@ -327,6 +330,32 @@ def main():
         "sample_rate": int(sample_rate),
     })
 
+    ref_spk_cache = {}
+    ref_errors = {}
+
+    def validate_ref_wav(path):
+        if path in ref_errors:
+            raise RuntimeError(ref_errors[path])
+        if not os.path.isfile(path):
+            ref_errors[path] = "参考音频文件不存在"
+            raise RuntimeError(ref_errors[path])
+        try:
+            import soundfile as sf
+            info = sf.info(path)
+            dur = info.frames / max(1, info.samplerate)
+            if info.samplerate < 16000:
+                raise RuntimeError(f"采样率为 {info.samplerate} Hz，需 ≥ 16 kHz")
+            if dur > 30.0:
+                raise RuntimeError(f"时长为 {dur:.1f} 秒，需 ≤ 30 秒")
+            if dur < 1.0:
+                raise RuntimeError(f"时长为 {dur:.1f} 秒，参考音频太短（建议 6–20 秒）")
+        except RuntimeError as e:
+            ref_errors[path] = f"参考音频不可用：{e}"
+            raise RuntimeError(ref_errors[path]) from None
+        except Exception as e:  # noqa: BLE001
+            ref_errors[path] = f"参考音频需为 wav / flac / ogg 格式且可读取：{e}"
+            raise RuntimeError(ref_errors[path]) from None
+
     def resolve_kokoro_voice(voice_id):
         name = os.path.basename((voice_id or "").strip() or "zf_001")
         if not name.endswith(".pt"):
@@ -358,12 +387,24 @@ def main():
         speed = min(2.0, max(0.5, speed))
         instruct = (req.get("style") or "").strip()
         voice_id = (req.get("voice") or "").strip()
+        ref_wav = (req.get("ref_wav") or "").strip()
+        ref_text = (req.get("ref_text") or "").strip()
+        if engine_name != "cosyvoice2":
+            ref_wav = ""
+            ref_text = ""
         mid = int(req.get("id", mid))
         chunks_text = split_text(text)
         if not text or not chunks_text:
             emit({"type": "done", "id": mid, "chunks": 0, "sentences": 0, "elapsed_ms": 0, "audio_s": 0.0})
             continue
-        if engine_name == "cosyvoice2" and instruct and "<|endofprompt|>" not in instruct:
+        if ref_wav:
+            try:
+                validate_ref_wav(ref_wav)
+            except Exception as e:  # noqa: BLE001
+                emit({"type": "error", "id": mid, "error": str(e)})
+                continue
+            instruct = ""
+        elif instruct and "<|endofprompt|>" not in instruct:
             instruct = instruct.rstrip() + "<|endofprompt|>"
 
         t1 = time.time()
@@ -422,7 +463,30 @@ def main():
             stretch = StreamStretch(speed) if abs(speed - 1.0) > 0.01 else None
             try:
                 set_all_random_seed(0)
-                if instruct:
+                if ref_wav:
+                    if ref_text:
+                        key = (ref_wav, ref_text)
+                        spk_id = ref_spk_cache.get(key)
+                        if spk_id is None:
+                            spk_id = f"user_{len(ref_spk_cache) + 1}"
+                            engine.add_zero_shot_spk(ref_text, ref_wav, spk_id)
+                            ref_spk_cache[key] = spk_id
+                        gen = engine.inference_zero_shot(
+                            tts_text=chunk_text,
+                            prompt_text="",
+                            prompt_wav="",
+                            zero_shot_spk_id=spk_id,
+                            stream=True,
+                            speed=speed,
+                        )
+                    else:
+                        gen = engine.inference_cross_lingual(
+                            tts_text=chunk_text,
+                            prompt_wav=ref_wav,
+                            stream=True,
+                            speed=speed,
+                        )
+                elif instruct:
                     gen = engine.inference_instruct2(
                         tts_text=chunk_text,
                         instruct_text=instruct,

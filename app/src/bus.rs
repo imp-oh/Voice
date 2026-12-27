@@ -83,6 +83,8 @@ pub enum UiEvent {
     HotkeySpeak,
     /// Text captured for read-aloud (selection copied via Ctrl+C, or clipboard fallback).
     SpeakText { text: Option<String>, source: String },
+    /// Reference audio picked for zero-shot voice cloning (None = cancelled).
+    SpeakRefPicked(Option<String>),
     /// Result of trying to register a global hotkey.
     HotkeyStatus { kind: HotkeyKind, ok: bool, label: String, detail: String },
     /// Folder picker returned for the model directory (None = cancelled).

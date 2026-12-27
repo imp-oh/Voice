@@ -384,6 +384,12 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         .clamp(0.5, 1.5);
     let default_speak_voice_idx = cfg_val.get("speak_voice_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let default_speak_custom = cfg_val.get("speak_custom").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let default_speak_ref_wav = cfg_val
+        .get("speak_ref_wav")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string());
+    let default_speak_ref_text = cfg_val.get("speak_ref_text").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let default_kokoro_voice_idx = cfg_val.get("kokoro_voice_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let default_download_source = cfg_val
         .get("download_source")
@@ -416,6 +422,8 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         default_speak_speed,
         default_speak_voice_idx,
         default_speak_custom,
+        default_speak_ref_wav,
+        default_speak_ref_text,
         default_tts_engine,
         default_kokoro_voice_idx,
         default_cosyvoice_dir: cosyvoice_dir,
