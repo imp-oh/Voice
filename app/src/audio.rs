@@ -1,15 +1,26 @@
 //! Own code: cpal input device enumeration and capture stream creation.
 
 use std::sync::mpsc::Sender;
+use std::thread;
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample, StreamConfig};
 
-use crate::bus::{AudioMsg, RawChunk};
+use crate::bus::{AudioMsg, RawChunk, UiEvent};
 
-/// Names of input-capable devices on the default host, deduplicated, in host order.
-pub fn list_input_devices() -> Result<Vec<String>, String> {
+/// Input-device inventory plus the OS default input endpoint at one point in time.
+pub struct InputSnapshot {
+    pub devices: Vec<String>,
+    pub default: Option<String>,
+}
+
+/// Enumerate input devices and the current system default from the same cpal host.
+pub fn input_snapshot() -> Result<InputSnapshot, String> {
     let host = cpal::default_host();
+    let default = host
+        .default_input_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
     let devices = host.input_devices().map_err(|e| format!("枚举输入设备失败：{e}"))?;
     let mut names: Vec<String> = Vec::new();
     for d in devices {
@@ -19,7 +30,12 @@ pub fn list_input_devices() -> Result<Vec<String>, String> {
             names.push(name);
         }
     }
-    Ok(names)
+    Ok(InputSnapshot { devices: names, default })
+}
+
+/// Names of input-capable devices on the default host, deduplicated, in host order.
+pub fn list_input_devices() -> Result<Vec<String>, String> {
+    input_snapshot().map(|s| s.devices)
 }
 
 /// Name of the host's default input device, if any.
@@ -27,6 +43,52 @@ pub fn default_input_device_name() -> Option<String> {
     let host = cpal::default_host();
     host.default_input_device()
         .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
+}
+
+/// Background poller for Bluetooth/headset plug and unplug events. cpal/WASAPI does not
+/// surface endpoint-change notifications, so poll the default host ~1s and notify the UI
+/// whenever the device list or the system default input changes.
+pub fn spawn_device_watcher(ui_tx: Sender<UiEvent>) {
+    let _ = thread::Builder::new().name("device-watch".into()).spawn(move || {
+        let mut last: Option<(Vec<String>, Option<String>)> = None;
+        let mut empty_streak: u32 = 0;
+        loop {
+            if let Ok(mut snap) = input_snapshot() {
+                // Endpoint enumeration can transiently come back empty right after a stream
+                // starts or while a Bluetooth endpoint reconnects; debounce empty snapshots.
+                if snap.devices.is_empty() {
+                    empty_streak += 1;
+                    if empty_streak < 3 {
+                        thread::sleep(Duration::from_millis(850));
+                        continue;
+                    }
+                    snap.default = None;
+                } else {
+                    empty_streak = 0;
+                    // If default lookup flickers to None while the previous default endpoint
+                    // is still present, keep it rather than emitting a false change.
+                    if snap.default.is_none() {
+                        if let Some((_, Some(prev_default))) = &last {
+                            if snap.devices.iter().any(|n| n == prev_default) {
+                                snap.default = Some(prev_default.clone());
+                            }
+                        }
+                    }
+                }
+                let cur = (snap.devices, snap.default);
+                if last.as_ref() != Some(&cur) {
+                    last = Some(cur.clone());
+                    if ui_tx
+                        .send(UiEvent::DevicesChanged { devices: cur.0, default: cur.1 })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(850));
+        }
+    });
 }
 
 fn build_capture<T>(

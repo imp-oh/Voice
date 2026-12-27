@@ -75,6 +75,8 @@ pub enum UiEvent {
     /// A `--wav` replay finished on its own.
     WavReplayDone,
     Error(String),
+    /// Input device list and/or OS default input endpoint changed.
+    DevicesChanged { devices: Vec<String>, default: Option<String> },
     /// Global hotkey was pressed.
     HotkeyToggle,
     /// Commit hotkey was pressed: fill the current interim text into the focused input now.

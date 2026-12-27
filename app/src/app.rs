@@ -253,6 +253,11 @@ pub struct VoiceApp {
     stream: Option<cpal::Stream>,
     devices: Vec<String>,
     selected: usize,
+    default_device: Option<String>,
+    follow_default_device: bool,
+    capture_device: Option<String>,
+    capture_retry_at: Option<Instant>,
+    capture_stale: bool,
     wav_stop: Option<Arc<AtomicBool>>,
 
     worker: Status,
@@ -383,14 +388,20 @@ impl VoiceApp {
             File::create(p).ok()
         });
 
-        let devices = audio::list_input_devices().unwrap_or_default();
-        let default_dev = audio::default_input_device_name();
-        let selected = settings
+        let snapshot = audio::input_snapshot().ok();
+        let devices = snapshot.as_ref().map(|s| s.devices.clone()).unwrap_or_default();
+        let default_dev = snapshot.and_then(|s| s.default);
+        let explicit_idx = settings
             .device
             .as_ref()
-            .and_then(|d| devices.iter().position(|n| n == d))
-            .or_else(|| default_dev.as_ref().and_then(|d| devices.iter().position(|n| n == d)))
-            .unwrap_or(0);
+            .filter(|d| !d.trim().is_empty())
+            .and_then(|d| devices.iter().position(|n| n == d));
+        let default_idx = default_dev.as_ref().and_then(|d| devices.iter().position(|n| n == d));
+        let (follow_default_device, selected) = match explicit_idx {
+            Some(i) => (false, i),
+            None => (true, default_idx.unwrap_or(0)),
+        };
+        audio::spawn_device_watcher(ui_tx.clone());
 
         Self {
             ui_rx,
@@ -401,6 +412,11 @@ impl VoiceApp {
             stream: None,
             devices,
             selected,
+            default_device: default_dev,
+            follow_default_device,
+            capture_device: None,
+            capture_retry_at: None,
+            capture_stale: false,
             wav_stop: None,
             worker: Status::Loading,
             worker_gen: 1,
@@ -624,6 +640,9 @@ impl VoiceApp {
                 }
             }
             UiEvent::CaptureFlushed => {}
+            UiEvent::DevicesChanged { devices, default } => {
+                self.apply_device_snapshot(devices, default, "watcher");
+            }
             UiEvent::WavReplayDone => {
                 if self.call_active {
                     self.call_active = false;
@@ -633,8 +652,20 @@ impl VoiceApp {
             }
             UiEvent::Error(e) => {
                 self.log_app(&format!("error: {e}"));
-                // transient audio-device overruns are logged only, never shown in the UI
-                if !e.contains("音频流错误") {
+                let audio_err = e.contains("音频流错误");
+                if audio_err
+                    && self.call_active
+                    && self.settings.wav.is_none()
+                    && !e.contains("underrun or overrun")
+                {
+                    self.log_app("capture stream lost; scheduling device switch/retry");
+                    if self.stream.take().is_some() {
+                        let _ = self.audio_tx.send(AudioMsg::Flush);
+                    }
+                    self.capture_device = None;
+                    self.capture_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                } else if !audio_err {
+                    // transient overruns are logged only, never shown in the UI
                     self.set_banner(e);
                 }
             }
@@ -1625,6 +1656,150 @@ impl VoiceApp {
         }
     }
 
+    fn default_device_index(&self) -> Option<usize> {
+        self.default_device
+            .as_ref()
+            .and_then(|d| self.devices.iter().position(|n| n == d))
+    }
+
+    /// Apply a fresh input-device inventory/default endpoint snapshot. While following the
+    /// system default (the default mode), selection tracks the new default; a manually chosen
+    /// device stays selected while present and falls back to follow-default once unplugged.
+    fn apply_device_snapshot(&mut self, devices: Vec<String>, default: Option<String>, why: &str) {
+        // A live capture stream can make endpoint enumeration transiently report zero devices;
+        // keep the active stream/device and mark it for a forced reopen if the same endpoint
+        // comes back later.
+        if self.call_active
+            && self.settings.wav.is_none()
+            && self.stream.is_some()
+            && devices.is_empty()
+        {
+            self.capture_stale = true;
+            self.log_app(&format!("devices snapshot ignored while capturing ({why}): empty list"));
+            return;
+        }
+        let default = match default {
+            Some(d) if devices.iter().any(|n| n == &d) => Some(d),
+            _ if devices == self.devices => self.default_device.clone(),
+            _ => None,
+        };
+        if devices == self.devices && default == self.default_device {
+            if self.capture_stale && self.call_active && self.settings.wav.is_none() {
+                self.capture_stale = false;
+                if self.stream.take().is_some() {
+                    let _ = self.audio_tx.send(AudioMsg::Flush);
+                }
+                self.capture_device = None;
+                self.retarget_capture("device returned");
+            }
+            return;
+        }
+        let old_count = self.devices.len();
+        let old_selected = self.devices.get(self.selected).cloned();
+        let old_default = self.default_device.clone();
+        let old_follow = self.follow_default_device;
+        self.devices = devices;
+        self.default_device = default;
+        let (follow, selected) = resolve_device_selection(
+            &self.devices,
+            self.default_device.as_deref(),
+            old_selected.as_deref(),
+            old_follow,
+        );
+        if !old_follow && follow {
+            self.log_app(&format!(
+                "selected device {:?} disconnected -> fallback to default {:?}",
+                old_selected, self.default_device
+            ));
+        }
+        self.follow_default_device = follow;
+        self.selected = selected;
+        let new_selected = self.devices.get(self.selected).cloned();
+        self.log_app(&format!(
+            "devices changed ({why}): count {}->{} default {:?}->{:?} selected {:?}->{:?} follow_default {}->{}",
+            old_count,
+            self.devices.len(),
+            old_default,
+            self.default_device,
+            old_selected,
+            new_selected,
+            old_follow,
+            self.follow_default_device
+        ));
+        let stale = self.capture_stale;
+        self.capture_stale = false;
+        if self.call_active
+            && self.settings.wav.is_none()
+            && (self.capture_device != new_selected || stale)
+        {
+            if stale && self.capture_device == new_selected {
+                if self.stream.take().is_some() {
+                    let _ = self.audio_tx.send(AudioMsg::Flush);
+                }
+                self.capture_device = None;
+            }
+            self.retarget_capture(why);
+        }
+    }
+
+    /// Reopen the capture stream on the currently selected device while a call is active.
+    /// Called on OS default changes, hot-plug updates, retry timers and manual selection.
+    fn retarget_capture(&mut self, why: &str) {
+        if !self.call_active || self.settings.wav.is_some() {
+            return;
+        }
+        let target = self.devices.get(self.selected).cloned();
+        let old_capture = self.capture_device.clone();
+        let Some(name) = target else {
+            let had = self.stream.take().is_some() || old_capture.is_some();
+            self.capture_device = None;
+            if had {
+                let _ = self.audio_tx.send(AudioMsg::Flush);
+                self.log_app(&format!("capture waiting: no input device ({why})"));
+                self.set_banner("输入设备已断开，等待麦克风重新接入…");
+            }
+            self.capture_retry_at = Some(Instant::now() + Duration::from_millis(1500));
+            return;
+        };
+        if self.capture_device.as_deref() == Some(name.as_str()) && self.stream.is_some() {
+            return;
+        }
+        let had_stream = self.stream.take().is_some();
+        self.capture_device = None;
+        if had_stream {
+            let _ = self.audio_tx.send(AudioMsg::Flush);
+        }
+        match audio::start_capture(&name, self.audio_tx.clone()) {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                self.capture_device = Some(name.clone());
+                self.capture_retry_at = None;
+                self.capture_stale = false;
+                self.banner = None;
+                self.log_app(&format!("capture switch -> device={name:?} ({why})"));
+            }
+            Err(e) => {
+                self.log_app(&format!("capture switch failed device={name:?} ({why}): {e}"));
+                // If the old device is still around (e.g. transient open error on the new
+                // default), fall back to it and retry the switch shortly afterwards.
+                if let Some(old) = old_capture.filter(|o| {
+                    o != &name && self.devices.iter().any(|n| n == o)
+                }) {
+                    if let Ok(stream) = audio::start_capture(&old, self.audio_tx.clone()) {
+                        self.stream = Some(stream);
+                        self.capture_device = Some(old.clone());
+                        self.capture_stale = false;
+                        self.log_app(&format!("capture fallback -> device={old:?}"));
+                    }
+                }
+                self.capture_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                if self.stream.is_none() {
+                    self.set_banner(format!("麦克风不可用：{e}"));
+                }
+            }
+        }
+    }
+
     fn start_call(&mut self) {
         if matches!(self.worker, Status::Failed(_) | Status::Exited(_)) {
             self.set_banner("模型进程不可用，请重启应用");
@@ -1634,11 +1809,17 @@ impl VoiceApp {
             let stop = Arc::new(AtomicBool::new(false));
             pipeline::spawn_wav_feeder(wav, self.audio_tx.clone(), self.ui_tx.clone(), stop.clone());
             self.wav_stop = Some(stop);
+            self.capture_device = None;
+            self.capture_retry_at = None;
+            self.capture_stale = false;
             self.call_active = true;
             self.call_started = Some(Instant::now());
             self.banner = None;
             self.log_app("call start (wav replay)");
             return;
+        }
+        if let Ok(snap) = audio::input_snapshot() {
+            self.apply_device_snapshot(snap.devices, snap.default, "start");
         }
         let Some(name) = self.devices.get(self.selected).cloned() else {
             self.set_banner("未检测到麦克风：请接入输入设备，或用 --wav <文件> 回放测试");
@@ -1647,6 +1828,9 @@ impl VoiceApp {
         match audio::start_capture(&name, self.audio_tx.clone()) {
             Ok(stream) => {
                 self.stream = Some(stream);
+                self.capture_device = Some(name.clone());
+                self.capture_retry_at = None;
+                self.capture_stale = false;
                 self.call_active = true;
                 self.call_started = Some(Instant::now());
                 self.banner = None;
@@ -1664,6 +1848,9 @@ impl VoiceApp {
             stop.store(true, Ordering::Relaxed);
         }
         self.stream = None; // dropping the stream stops capture
+        self.capture_device = None;
+        self.capture_retry_at = None;
+        self.capture_stale = false;
         let _ = self.audio_tx.send(AudioMsg::Flush);
         self.call_active = false;
         self.call_started = None;
@@ -1672,20 +1859,15 @@ impl VoiceApp {
     }
 
     fn refresh_devices(&mut self) {
-        match audio::list_input_devices() {
-            Ok(list) => {
-                self.log_app(&format!("refresh devices count={} list={list:?}", list.len()));
-                let prev = self.devices.get(self.selected).cloned();
-                self.devices = list;
-                if self.devices.is_empty() {
-                    self.selected = 0;
-                } else {
-                    let default_dev = audio::default_input_device_name();
-                    self.selected = prev
-                        .and_then(|p| self.devices.iter().position(|n| n == &p))
-                        .or_else(|| default_dev.and_then(|d| self.devices.iter().position(|n| n == &d)))
-                        .unwrap_or(0);
-                }
+        match audio::input_snapshot() {
+            Ok(snap) => {
+                self.log_app(&format!(
+                    "refresh devices count={} default={:?} list={:?}",
+                    snap.devices.len(),
+                    snap.default,
+                    snap.devices
+                ));
+                self.apply_device_snapshot(snap.devices, snap.default, "manual refresh");
             }
             Err(e) => self.set_banner(e),
         }
@@ -2020,6 +2202,7 @@ impl VoiceApp {
         let mut pick_ref_audio = false;
         let mut clear_ref_audio = false;
         let mut live_speed: Option<f32> = None;
+        let mut device_retarget = false;
         let before_always_on_top = self.always_on_top;
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
@@ -2126,31 +2309,69 @@ impl VoiceApp {
                                             do_refresh = true;
                                         }
                                         ui.add_space(4.0);
-                                        let selected_text = self
-                                            .devices
-                                            .get(self.selected)
-                                            .cloned()
-                                            .unwrap_or_else(|| "（无设备）".to_string());
+                                        let selected_text = if self.follow_default_device {
+                                            match self.devices.get(self.selected) {
+                                                Some(n) => format!("自动 · {n}"),
+                                                None => "跟随系统默认（无设备）".to_string(),
+                                            }
+                                        } else {
+                                            self.devices
+                                                .get(self.selected)
+                                                .cloned()
+                                                .unwrap_or_else(|| "（无设备）".to_string())
+                                        };
+                                        let default_dev = self.default_device.clone();
+                                        let mut picked_follow = false;
                                         let mut picked: Option<(usize, String)> = None;
                                         egui::ComboBox::from_id_salt("input_device")
                                             .width(220.0)
                                             .selected_text(RichText::new(selected_text).size(12.5).color(SF_LABEL))
                                             .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.follow_default_device,
+                                                        RichText::new("跟随系统默认（自动）").size(12.5).color(SF_LABEL),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    picked_follow = true;
+                                                }
                                                 if self.devices.is_empty() {
                                                     ui.label(RichText::new("（无设备）").size(12.5).color(SF_TERTIARY));
                                                 }
                                                 for (i, name) in self.devices.iter().enumerate() {
+                                                    let is_default = default_dev.as_deref() == Some(name.as_str());
+                                                    let label = if is_default {
+                                                        format!("{name} · 系统默认")
+                                                    } else {
+                                                        name.clone()
+                                                    };
+                                                    let sel = !self.follow_default_device && self.selected == i;
                                                     if ui
-                                                        .selectable_label(self.selected == i, RichText::new(name).size(12.5).color(SF_LABEL))
+                                                        .selectable_label(sel, RichText::new(label).size(12.5).color(SF_LABEL))
                                                         .clicked()
                                                     {
-                                                        self.selected = i;
                                                         picked = Some((i, name.clone()));
                                                     }
                                                 }
                                             });
+                                        if picked_follow {
+                                            self.follow_default_device = true;
+                                            if let Some(i) = self.default_device_index() {
+                                                self.selected = i;
+                                            }
+                                            device_retarget = true;
+                                            self.log_app(&format!(
+                                                "select device follow_default=true selected={:?} default={:?}",
+                                                self.devices.get(self.selected),
+                                                self.default_device
+                                            ));
+                                        }
                                         if let Some((i, name)) = picked {
-                                            self.log_app(&format!("select device index={i} name={name:?}"));
+                                            self.selected = i;
+                                            self.follow_default_device = false;
+                                            device_retarget = true;
+                                            self.log_app(&format!("select device index={i} name={name:?} follow_default=false"));
                                         }
                                     }
                                 });
@@ -2815,6 +3036,9 @@ impl VoiceApp {
             self.save_speak_settings();
             self.log_app("ref audio cleared");
         }
+        if device_retarget && self.call_active && self.settings.wav.is_none() {
+            self.retarget_capture("settings selection");
+        }
         if save_speak {
             self.save_speak_settings();
         }
@@ -3159,6 +3383,14 @@ impl eframe::App for VoiceApp {
 
         while let Ok(ev) = self.ui_rx.try_recv() {
             self.handle_event(ev);
+        }
+        if self.call_active && self.stream.is_none() && self.settings.wav.is_none() {
+            if self.capture_retry_at.map_or(false, |t| Instant::now() >= t) {
+                self.retarget_capture("retry");
+            }
+            if let Some(t) = self.capture_retry_at {
+                ctx.request_repaint_after(t.saturating_duration_since(Instant::now()));
+            }
         }
         self.time = ctx.input(|i| i.time) as f32;
 
@@ -3832,6 +4064,29 @@ fn short_device(device: &str) -> String {
     }
 }
 
+/// Decide the selected input device after an inventory/default snapshot.
+/// Follow-default mode tracks the OS default; manual mode keeps its device while it exists
+/// and falls back to follow-default once that device disappears.
+fn resolve_device_selection(
+    devices: &[String],
+    default: Option<&str>,
+    previous: Option<&str>,
+    follow_default: bool,
+) -> (bool, usize) {
+    if devices.is_empty() {
+        return (follow_default, 0);
+    }
+    let default_idx = default.and_then(|d| devices.iter().position(|n| n == d));
+    let previous_idx = previous.and_then(|p| devices.iter().position(|n| n == p));
+    if follow_default {
+        (true, default_idx.or(previous_idx).unwrap_or(0))
+    } else if let Some(i) = previous_idx {
+        (false, i)
+    } else {
+        (true, default_idx.unwrap_or(0))
+    }
+}
+
 fn setup_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = WINDOW_BG;
@@ -3929,4 +4184,63 @@ fn install_system_fonts(ctx: &egui::Context) {
         *fam = ordered;
     }
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_device_selection;
+
+    fn list(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn follow_default_switches_when_bluetooth_headset_disconnects() {
+        let before = list(&["耳机 (BT)", "内置麦克风"]);
+        let (follow, idx) =
+            resolve_device_selection(&before, Some("耳机 (BT)"), Some("耳机 (BT)"), true);
+        assert!(follow);
+        assert_eq!(idx, 0);
+
+        let after = list(&["内置麦克风"]);
+        let (follow, idx) =
+            resolve_device_selection(&after, Some("内置麦克风"), Some("耳机 (BT)"), true);
+        assert!(follow);
+        assert_eq!(idx, 0, "follow default falls back to built-in mic");
+    }
+
+    #[test]
+    fn follow_default_tracks_new_default_when_headset_connects() {
+        let devices = list(&["内置麦克风", "耳机 (BT)"]);
+        let (follow, idx) = resolve_device_selection(
+            &devices,
+            Some("耳机 (BT)"),
+            Some("内置麦克风"),
+            true,
+        );
+        assert!(follow);
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn manual_selection_sticks_while_present_then_falls_back() {
+        let devices = list(&["耳机 (BT)", "内置麦克风", "USB Mic"]);
+        let (follow, idx) =
+            resolve_device_selection(&devices, Some("耳机 (BT)"), Some("USB Mic"), false);
+        assert!(!follow);
+        assert_eq!(idx, 2, "manual device remains selected while still listed");
+
+        let gone = list(&["内置麦克风"]);
+        let (follow, idx) =
+            resolve_device_selection(&gone, Some("内置麦克风"), Some("USB Mic"), false);
+        assert!(follow, "lost manual device switches to follow-default");
+        assert_eq!(idx, 0);
+    }
+
+    #[test]
+    fn empty_device_list_keeps_index_zero() {
+        let (follow, idx) = resolve_device_selection(&[], Some("耳机"), Some("耳机"), true);
+        assert!(follow);
+        assert_eq!(idx, 0);
+    }
 }
