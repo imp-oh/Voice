@@ -311,6 +311,7 @@ pub struct VoiceApp {
     tts_started: bool,
     tts_tx: Option<Sender<TtsMsg>>,
     tts_status: Status,
+    tts_restart_pending: bool,
     playback: Option<playback::PlaybackHandle>,
     speak_id: u64,
     speak_text: String,
@@ -452,6 +453,7 @@ impl VoiceApp {
             tts_started: false,
             tts_tx: None,
             tts_status: Status::Loading,
+            tts_restart_pending: false,
             playback: None,
             speak_id: 0,
             speak_text: String::new(),
@@ -756,6 +758,7 @@ impl VoiceApp {
                     if let Some(pb) = &self.playback {
                         pb.stop();
                     }
+                    self.flush_pending_tts_restart();
                 }
             }
             UiEvent::SpeakFinished { id } => {
@@ -763,6 +766,7 @@ impl VoiceApp {
                     self.speak_state = SpeakState::Done;
                     self.speak_buffering = false;
                     self.log_app(&format!("speech finished id={id}"));
+                    self.flush_pending_tts_restart();
                 }
             }
             UiEvent::PlaybackBuffering { id, buffering, buffered_ms } => {
@@ -1014,6 +1018,10 @@ impl VoiceApp {
             self.set_banner(hint);
             return false;
         }
+        if self.tts_restart_pending {
+            self.tts_restart_pending = false;
+            self.restart_tts_backend();
+        }
         if self.tts_started {
             return true;
         }
@@ -1158,6 +1166,7 @@ impl VoiceApp {
 
     /// Stop the current TTS sidecar so the next speak lazily starts it with new engine/model.
     fn restart_tts_backend(&mut self) {
+        self.tts_restart_pending = false;
         if let Some(tx) = &self.tts_tx {
             let _ = tx.send(TtsMsg::Shutdown);
         }
@@ -1177,6 +1186,32 @@ impl VoiceApp {
         self.speak_buffering = false;
     }
 
+    /// Engine/model changes while a read-aloud is active or paused are deferred so the
+    /// current utterance/queue survives switching tabs or engine chips in Settings; the
+    /// new backend is started lazily after the utterance ends or on the next speak.
+    fn request_tts_backend_restart(&mut self, why: &str) {
+        if matches!(
+            self.speak_state,
+            SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused
+        ) {
+            self.tts_restart_pending = true;
+            self.log_app(&format!("tts restart deferred while speak active ({why})"));
+            return;
+        }
+        self.restart_tts_backend();
+    }
+
+    fn flush_pending_tts_restart(&mut self) {
+        if self.tts_restart_pending
+            && !matches!(
+                self.speak_state,
+                SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused
+            )
+        {
+            self.restart_tts_backend();
+        }
+    }
+
     fn switch_tts_engine(&mut self, engine: TtsEngine, why: &str) {
         if self.tts_engine == engine {
             return;
@@ -1184,7 +1219,7 @@ impl VoiceApp {
         self.log_app(&format!("tts engine switch {} -> {} ({why})", self.tts_engine.as_str(), engine.as_str()));
         self.tts_engine = engine;
         self.persist_config("tts_engine", serde_json::json!(engine.as_str()));
-        self.restart_tts_backend();
+        self.request_tts_backend_restart("engine switch");
     }
 
     fn apply_tts_model_dir(&mut self, engine: TtsEngine, dir: PathBuf) {
@@ -1198,7 +1233,7 @@ impl VoiceApp {
         }
         self.persist_config(key, serde_json::json!(dir.to_string_lossy()));
         if self.tts_engine == engine {
-            self.restart_tts_backend();
+            self.request_tts_backend_restart("model dir");
         }
         self.log_app(&format!("tts model dir [{}] -> {}", engine.as_str(), dir.display()));
     }
@@ -1496,6 +1531,7 @@ impl VoiceApp {
         }
         self.speak_buffering = false;
         self.log_app(&format!("speak stop ({why})"));
+        self.flush_pending_tts_restart();
     }
 
     fn begin_hotkey_capture(&mut self, kind: HotkeyKind) {
