@@ -231,15 +231,21 @@ mod imp {
         }
     }
 
-    /// Add `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` (and drop `WS_EX_APPWINDOW`) on the window.
+    /// Add `WS_EX_NOACTIVATE` and keep the capsule out of the taskbar (`WS_EX_TOOLWINDOW`)
+    /// while it is pinned on top; when the user turns off "always on top", expose it in the
+    /// taskbar/Alt+Tab (`WS_EX_APPWINDOW`) so it can still be recovered if covered.
     /// winit re-applies its own cached ex-style in some situations, so the app calls this
     /// periodically; returns `true` when bits had to be (re)written.
-    pub fn ensure_no_activate(hwnd: isize) -> bool {
+    pub fn ensure_no_activate(hwnd: isize, keep_on_top: bool) -> bool {
         unsafe {
             let h = hwnd as HWND;
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            let want = (ex | (WS_EX_NOACTIVATE as isize) | (WS_EX_TOOLWINDOW as isize))
-                & !(WS_EX_APPWINDOW as isize);
+            let base = ex | (WS_EX_NOACTIVATE as isize);
+            let want = if keep_on_top {
+                (base | (WS_EX_TOOLWINDOW as isize)) & !(WS_EX_APPWINDOW as isize)
+            } else {
+                (base & !(WS_EX_TOOLWINDOW as isize)) | (WS_EX_APPWINDOW as isize)
+            };
             if want == ex {
                 return false;
             }
@@ -294,10 +300,10 @@ mod imp {
         }
     }
 
-    pub fn make_no_activate(title: &str) -> Result<isize, String> {
+    pub fn make_no_activate(title: &str, keep_on_top: bool) -> Result<isize, String> {
         unsafe {
             let hwnd = find_own_window(title).ok_or_else(|| format!("未找到标题为「{title}」的窗口"))?;
-            ensure_no_activate(hwnd as isize);
+            ensure_no_activate(hwnd as isize, keep_on_top);
             Ok(hwnd as isize)
         }
     }
@@ -620,13 +626,13 @@ mod imp {
 mod imp {
     use super::*;
 
-    pub fn ensure_no_activate(_hwnd: isize) -> bool {
+    pub fn ensure_no_activate(_hwnd: isize, _keep_on_top: bool) -> bool {
         false
     }
 
     pub fn set_pill_region(_hwnd: isize, _w: i32, _h: i32, _r_top: i32, _r_bottom: i32) {}
 
-    pub fn make_no_activate(_title: &str) -> Result<isize, String> {
+    pub fn make_no_activate(_title: &str, _keep_on_top: bool) -> Result<isize, String> {
         Err("仅 Windows 支持无焦点置顶胶囊条样式".into())
     }
 

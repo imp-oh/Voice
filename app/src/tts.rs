@@ -30,6 +30,8 @@ pub struct TtsConfig {
 #[derive(Debug)]
 pub enum TtsMsg {
     Speak { id: u64, text: String, speed: f32, style: String, voice: String, ref_wav: String, ref_text: String },
+    Pause,
+    Resume,
     Cancel,
     Shutdown,
 }
@@ -181,6 +183,12 @@ fn run_session(gen: u64, cfg: TtsConfig, rx: Receiver<TtsMsg>, ui_tx: Sender<UiE
                     });
                     break;
                 }
+            }
+            Ok(TtsMsg::Pause) => {
+                let _ = writer.write_all(b"{\"type\":\"pause\"}\n").and_then(|_| writer.flush());
+            }
+            Ok(TtsMsg::Resume) => {
+                let _ = writer.write_all(b"{\"type\":\"resume\"}\n").and_then(|_| writer.flush());
             }
             Ok(TtsMsg::Cancel) => {
                 let _ = writer.write_all(b"{\"type\":\"cancel\"}\n").and_then(|_| writer.flush());

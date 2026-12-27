@@ -18,6 +18,10 @@ pub enum PlayCmd {
     Stop,
     /// Change the live playback rate (0.5..1.5) without touching queued audio or position.
     SetSpeed(f32),
+    /// Freeze output (hold the queue intact); the sidecar pauses synthesis too.
+    Pause,
+    /// Resume after a Pause from the exact queued sample.
+    Resume,
 }
 
 pub struct PlaybackHandle {
@@ -41,6 +45,14 @@ impl PlaybackHandle {
 
     pub fn set_speed(&self, speed: f32) {
         let _ = self.tx.send(PlayCmd::SetSpeed(speed.clamp(0.5, 1.5)));
+    }
+
+    pub fn pause(&self) {
+        let _ = self.tx.send(PlayCmd::Pause);
+    }
+
+    pub fn resume(&self) {
+        let _ = self.tx.send(PlayCmd::Resume);
     }
 }
 
@@ -169,6 +181,7 @@ where
     let mut rs = LinearResampler::new(out_sr, out_sr);
     let mut gate = BufferGate::new();
     let mut reported: Option<(u64, bool)> = None;
+    let mut paused = false;
     let stream = device
         .build_output_stream::<T, _, _>(
             config,
@@ -205,20 +218,27 @@ where
                             queue.clear();
                             gate.reset();
                             reported = None;
+                            paused = false;
                         }
                         PlayCmd::SetSpeed(s) => {
                             speed = s.clamp(0.5, 1.5);
                             rs.set_speed(speed);
                         }
+                        PlayCmd::Pause => {
+                            paused = true;
+                        }
+                        PlayCmd::Resume => {
+                            paused = false;
+                        }
                     }
                 }
                 let ending = cur_id != 0 && end_id == Some(cur_id);
-                let playing = if cur_id == 0 {
+                let playing = if paused || cur_id == 0 {
                     false
                 } else {
                     gate.should_play(queue.len(), out_sr, ending)
                 };
-                if cur_id != 0 {
+                if cur_id != 0 && !paused {
                     let waiting = gate.is_waiting();
                     if reported != Some((cur_id, waiting)) {
                         reported = Some((cur_id, waiting));
@@ -239,7 +259,7 @@ where
                         *slot = <T as FromSample<f32>>::from_sample_(s);
                     }
                 }
-                if cur_id != 0 && end_id == Some(cur_id) && queue.is_empty() {
+                if !paused && cur_id != 0 && end_id == Some(cur_id) && queue.is_empty() {
                     let finished_id = cur_id;
                     end_id = None;
                     cur_id = 0;

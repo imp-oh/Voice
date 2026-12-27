@@ -244,7 +244,7 @@ def main():
     # ---- request reader thread -------------------------------------------------
     pending = {}
     cond = threading.Condition()
-    state = {"quit": False, "newest": None}
+    state = {"quit": False, "newest": None, "paused": False}
 
     def reader():
         while True:
@@ -268,11 +268,21 @@ def main():
                 with cond:
                     pending[mid] = msg
                     state["newest"] = mid
+                    state["paused"] = False
+                    cond.notify()
+            elif t == "pause":
+                with cond:
+                    state["paused"] = True
+                    cond.notify()
+            elif t == "resume":
+                with cond:
+                    state["paused"] = False
                     cond.notify()
             elif t == "cancel":
                 with cond:
                     pending.clear()
                     state["newest"] = -1
+                    state["paused"] = False
                     cond.notify()
             elif t == "ping":
                 emit({"type": "pong"})
@@ -370,6 +380,13 @@ def main():
         raise RuntimeError("未找到 Kokoro 发音人文件（voices/*.pt），请重新下载模型")
 
     # ---- job loop --------------------------------------------------------------
+    def wait_if_paused(mid):
+        """Block while paused, preserving the active generator at its exact yield point."""
+        with cond:
+            while state["paused"] and state["newest"] == mid and not state["quit"]:
+                cond.wait()
+            return state["newest"] != mid or state["quit"]
+
     while True:
         with cond:
             while not state["quit"] and not pending:
@@ -430,18 +447,14 @@ def main():
             })
 
         for chunk_text in chunks_text:
-            with cond:
-                if state["newest"] != mid or state["quit"]:
-                    cancelled = True
-                    break
+            if wait_if_paused(mid):
+                cancelled = True
+                break
             if engine_name == "kokoro":
                 try:
                     vpath = resolve_kokoro_voice(voice_id)
                     for res in kokoro_pipe(chunk_text, voice=vpath, speed=speed):
-                        with cond:
-                            newest = state["newest"]
-                            quit_now = state["quit"]
-                        if newest != mid or quit_now:
+                        if wait_if_paused(mid):
                             cancelled = True
                             break
                         audio = res.audio
@@ -504,10 +517,7 @@ def main():
                         speed=speed,
                     )
                 for out in gen:
-                    with cond:
-                        newest = state["newest"]
-                        quit_now = state["quit"]
-                    if newest != mid or quit_now:
+                    if wait_if_paused(mid):
                         cancelled = True
                         break
                     wav = out["tts_speech"]
@@ -530,6 +540,9 @@ def main():
             if cancelled:
                 break
             if stretch is not None:
+                if wait_if_paused(mid):
+                    cancelled = True
+                    break
                 emit_audio(stretch.flush())
         if not cancelled:
             emit({

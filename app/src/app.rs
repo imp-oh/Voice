@@ -31,8 +31,8 @@ const HISTORY_FOOTER_H: f32 = 22.0;
 const HISTORY_TOTAL_H: f32 = 376.0; // 84 pill + 10 gap + 246 list + 4 + 22 footer + 10 bottom
 const SETTINGS_BODY_H: f32 = 462.0;
 const SETTINGS_TOTAL_H: f32 = 566.0; // 84 pill + 10 gap + 462 body + 10 bottom
-const SPEAK_BODY_H: f32 = 162.0;
-const SPEAK_TOTAL_H: f32 = 266.0; // 84 pill + 10 gap + 162 body + 10 bottom
+const SPEAK_BODY_H: f32 = 130.0;
+const SPEAK_TOTAL_H: f32 = 234.0; // 84 pill + 10 gap + 130 body + 10 bottom
 const MASCOT_FRAME_SIZE: usize = 192;
 static MASCOT_FRAMES_RGBA: &[u8] = include_bytes!("../mascot_frames_192.rgba");
 
@@ -188,6 +188,7 @@ pub struct AppSettings {
     pub default_speak_custom: String,
     pub default_speak_ref_wav: Option<String>,
     pub default_speak_ref_text: String,
+    pub default_always_on_top: bool,
     pub default_tts_engine: String,
     pub default_kokoro_voice_idx: usize,
     pub default_cosyvoice_dir: PathBuf,
@@ -220,6 +221,7 @@ enum SpeakState {
     Idle,
     Loading,
     Speaking,
+    Paused,
     Done,
     Stopped,
 }
@@ -285,6 +287,7 @@ pub struct VoiceApp {
     region_h: f32,
     hwnd: Option<isize>,
     window_styled: bool,
+    always_on_top: bool,
     drag_anchor: Option<(i32, i32)>,
     hotkey: win::HotkeyController,
     hotkey_cfg: win::HotkeyConfig,
@@ -362,6 +365,7 @@ impl VoiceApp {
         let speak_custom = settings.default_speak_custom.clone();
         let speak_ref_wav = settings.default_speak_ref_wav.clone();
         let speak_ref_text = settings.default_speak_ref_text.clone();
+        let always_on_top = settings.default_always_on_top;
         let tts_engine = TtsEngine::from_str(&settings.default_tts_engine);
         let kokoro_voice_idx = settings.default_kokoro_voice_idx.min(KOKORO_VOICES.len() - 1);
         let cosyvoice_dir = settings.default_cosyvoice_dir.clone();
@@ -425,6 +429,7 @@ impl VoiceApp {
             region_h: -1.0,
             hwnd: None,
             window_styled: false,
+            always_on_top,
             drag_anchor: None,
             hotkey,
             hotkey_cfg: win::initial_hotkey_config(),
@@ -700,7 +705,7 @@ impl VoiceApp {
                         self.log_app(&format!("tts worker failed error={e:?}"));
                         self.tts_status = Status::Failed(e.clone());
                         self.set_banner(format!("语音播报模型加载失败：{e}"));
-                        if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
+                        if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused) {
                             self.speak_state = SpeakState::Stopped;
                         }
                         self.speak_buffering = false;
@@ -711,7 +716,7 @@ impl VoiceApp {
                     WorkerState::Exited(e) => {
                         self.log_app(&format!("tts worker exited detail={e:?}"));
                         self.tts_status = Status::Exited(e.clone());
-                        if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
+                        if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused) {
                             self.speak_state = SpeakState::Stopped;
                         }
                         self.speak_buffering = false;
@@ -721,7 +726,9 @@ impl VoiceApp {
                 }
             }
             UiEvent::TtsChunk { id, sample_rate, samples } => {
-                if id == self.speak_id && matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
+                if id == self.speak_id
+                    && matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused)
+                {
                     if self.speak_state == SpeakState::Loading {
                         self.speak_state = SpeakState::Speaking;
                     }
@@ -752,7 +759,7 @@ impl VoiceApp {
                 }
             }
             UiEvent::SpeakFinished { id } => {
-                if id == self.speak_id && self.speak_state == SpeakState::Speaking {
+                if id == self.speak_id && matches!(self.speak_state, SpeakState::Speaking | SpeakState::Paused) {
                     self.speak_state = SpeakState::Done;
                     self.speak_buffering = false;
                     self.log_app(&format!("speech finished id={id}"));
@@ -1161,9 +1168,13 @@ impl VoiceApp {
         self.tts_tx = None;
         self.tts_gen += 1;
         self.tts_status = Status::Loading;
-        if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
+        if matches!(
+            self.speak_state,
+            SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused
+        ) {
             self.speak_state = SpeakState::Stopped;
         }
+        self.speak_buffering = false;
     }
 
     fn switch_tts_engine(&mut self, engine: TtsEngine, why: &str) {
@@ -1412,7 +1423,7 @@ impl VoiceApp {
         if let Some(pb) = &self.playback {
             pb.set_speed(speed);
         }
-        let live = matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking);
+        let live = matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused);
         self.log_app(&format!("speak rate -> {:.2} live={live} (no re-synthesis)", speed));
     }
 
@@ -1438,6 +1449,39 @@ impl VoiceApp {
                 .pick_file();
             let _ = tx.send(UiEvent::SpeakRefPicked(picked.map(|p| p.to_string_lossy().to_string())));
         });
+    }
+
+    fn pause_speak(&mut self, why: &str) {
+        if !matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
+            return;
+        }
+        if let Some(tx) = &self.tts_tx {
+            let _ = tx.send(TtsMsg::Pause);
+        }
+        if let Some(pb) = &self.playback {
+            pb.pause();
+        }
+        self.speak_state = SpeakState::Paused;
+        self.speak_buffering = false;
+        self.log_app(&format!("speak pause ({why})"));
+    }
+
+    fn resume_speak(&mut self, why: &str) {
+        if self.speak_state != SpeakState::Paused {
+            return;
+        }
+        if let Some(tx) = &self.tts_tx {
+            let _ = tx.send(TtsMsg::Resume);
+        }
+        if let Some(pb) = &self.playback {
+            pb.resume();
+        }
+        self.speak_state = if matches!(self.tts_status, Status::Ready { .. }) {
+            SpeakState::Speaking
+        } else {
+            SpeakState::Loading
+        };
+        self.log_app(&format!("speak resume ({why})"));
     }
 
     fn stop_speak(&mut self, why: &str) {
@@ -1483,7 +1527,7 @@ impl VoiceApp {
         self.capture_prev_fg = 0;
         win::restore_foreground(prev);
         if let Some(h) = self.hwnd {
-            win::ensure_no_activate(h);
+            win::ensure_no_activate(h, self.always_on_top);
         }
         self.hotkey.update(self.hotkey_cfg.clone());
     }
@@ -1785,7 +1829,9 @@ impl VoiceApp {
 
     fn draw_speak_panel(&mut self, ui: &mut egui::Ui) {
         let mut do_close = false;
-        let mut do_stop = false;
+        let mut do_pause = false;
+        let mut do_resume = false;
+        let mut do_replay = false;
         let mut new_speed: Option<f32> = None;
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
@@ -1836,51 +1882,83 @@ impl VoiceApp {
                         }
                     }
                     SpeakState::Done => (format!("朗读完成 · {n} 字"), SF_SWITCH_ON),
+                    SpeakState::Paused => ("已暂停".to_string(), AMBER),
                     SpeakState::Stopped => ("已停止".to_string(), SF_SECONDARY),
                 };
                 ui.label(RichText::new(st).size(11.5).color(sc));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let busy = matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking);
                     if busy {
-                        if ui.add(apple_button("停止朗读", true)).clicked() {
-                            do_stop = true;
+                        if ui.add(apple_button("暂停朗读", false)).clicked() {
+                            do_pause = true;
                         }
-                    } else if ui.add(apple_button("关闭", false)).clicked() {
-                        do_close = true;
+                    } else if self.speak_state == SpeakState::Paused {
+                        if ui.add(apple_button("继续朗读", false)).clicked() {
+                            do_resume = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui.add(apple_button("从头重读", false)).clicked() {
+                            do_replay = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui.add(apple_button("关闭", false)).clicked() {
+                            do_close = true;
+                        }
+                    } else {
+                        if ui.add(apple_button("重新朗读", false)).clicked() {
+                            do_replay = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui.add(apple_button("关闭", false)).clicked() {
+                            do_close = true;
+                        }
                     }
-                });
-            },
-        );
-        ui.add_space(6.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 26.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.add_space(2.0);
-                ui.label(RichText::new("语速").size(11.5).color(SF_SECONDARY));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let vc = if (self.speak_speed - 1.0).abs() < 0.005 { SF_SECONDARY } else { ORANGE };
-                    ui.label(RichText::new(format!("{:.2}×", self.speak_speed)).size(12.0).color(vc));
                     ui.add_space(8.0);
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let vc = if (self.speak_speed - 1.0).abs() < 0.005 { SF_SECONDARY } else { ORANGE };
                     let cur = self.speak_speed;
-                    for preset in [1.5f32, 1.25, 1.0, 0.75] {
-                        let label = format!("{preset:.2}×");
-                        let sel = (cur - preset).abs() < 0.005;
-                        if apple_chip(ui, &label, sel).clicked() && !sel {
-                            new_speed = Some(preset);
-                        }
+                    let mut picked: Option<f32> = None;
+                    egui::ComboBox::from_id_salt("speak_speed_bar")
+                        .width(70.0)
+                        .selected_text(RichText::new(format!("{cur:.2}×")).size(12.0).color(vc))
+                        .show_ui(ui, |ui| {
+                            for preset in [0.5f32, 0.75, 1.0, 1.25, 1.5] {
+                                let sel = (cur - preset).abs() < 0.005;
+                                let color = if sel { ORANGE } else { SF_LABEL };
+                                if ui
+                                    .selectable_label(sel, RichText::new(format!("{preset:.2}×")).size(12.0).color(color))
+                                    .clicked()
+                                {
+                                    picked = Some(preset);
+                                }
+                            }
+                        });
+                    if let Some(preset) = picked {
+                        new_speed = Some(preset);
                     }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("语速").size(11.5).color(SF_SECONDARY));
                 });
             },
         );
-        if do_stop {
-            self.stop_speak("button");
+        if do_pause {
+            self.pause_speak("button");
+        }
+        if do_resume {
+            self.resume_speak("button");
         }
         if let Some(v) = new_speed {
             self.change_speak_speed(v);
         }
+        if do_replay {
+            let text = self.speak_text.clone();
+            if !text.trim().is_empty() {
+                self.begin_speak(text, "restart");
+            }
+        }
         if do_close {
+            if self.speak_state == SpeakState::Paused {
+                self.stop_speak("close");
+            }
             self.panel = None;
             self.log_app("panel -> None");
         }
@@ -1906,6 +1984,7 @@ impl VoiceApp {
         let mut pick_ref_audio = false;
         let mut clear_ref_audio = false;
         let mut live_speed: Option<f32> = None;
+        let before_always_on_top = self.always_on_top;
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
 
@@ -2070,6 +2149,25 @@ impl VoiceApp {
                             settings_separator(ui);
                             toggle_row(ui, "句末加空格", &mut self.append_space, "space");
                         });
+
+                        // Group 3 — window behavior
+                        settings_header(ui, "窗口", false);
+                        settings_group(ui, 36.0, |ui| {
+                            toggle_row(ui, "始终置顶", &mut self.always_on_top, "always_on_top");
+                        });
+                        ui.add_space(4.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 16.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("关闭后窗口可被其他应用遮挡；重新打开开关即可恢复置顶。")
+                                        .size(11.0)
+                                        .color(SF_TERTIARY),
+                                );
+                            },
+                        );
 
             }
             SettingsTab::Speak => {
@@ -2684,6 +2782,18 @@ impl VoiceApp {
         if save_speak {
             self.save_speak_settings();
         }
+        if self.always_on_top != before_always_on_top {
+            self.persist_config("always_on_top", serde_json::json!(self.always_on_top));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }));
+            if let Some(h) = self.hwnd {
+                win::ensure_no_activate(h, self.always_on_top);
+            }
+            self.log_app(&format!("always_on_top -> {}", self.always_on_top));
+        }
     }
 
     fn draw_all(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2691,6 +2801,7 @@ impl VoiceApp {
         let mut do_stop = false;
         let mut do_history = false;
         let mut do_settings = false;
+        let mut do_open_speak = false;
 
         let painter = ui.painter().clone();
         // One borderless rounded card fills the window: the pill when collapsed, the pill plus
@@ -2751,7 +2862,7 @@ impl VoiceApp {
 
         // ---- waveform: independent audio feedback (orange -> yellow while listening, amber while reading) ----
         let listening = self.call_active;
-        let tts_active = matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking);
+        let tts_active = matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused);
         let speaking = !listening && tts_active;
         let mood = if listening {
             MascotMood::Listening
@@ -2877,7 +2988,16 @@ impl VoiceApp {
         }
 
         // ---- clicks ----
-        if r_toggle.clicked() || r_mic.clicked() {
+        if r_toggle.clicked() {
+            if tts_active {
+                // While a read-aloud is active, clicking the mascot brings back the speak panel
+                // even if it was hidden by switching to Settings/History.
+                do_open_speak = true;
+            } else {
+                do_toggle = true;
+            }
+        }
+        if r_mic.clicked() {
             do_toggle = true;
         }
         if r_gear.clicked() {
@@ -2952,6 +3072,13 @@ impl VoiceApp {
             self.panel = if self.panel == Some(Panel::Settings) { None } else { Some(Panel::Settings) };
             self.log_app(&format!("panel -> {:?}", self.panel));
         }
+        if do_open_speak
+            && matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused)
+            && self.panel != Some(Panel::Speak)
+        {
+            self.panel = Some(Panel::Speak);
+            self.log_app("mascot -> Speak");
+        }
         if do_toggle {
             self.toggle_call();
         }
@@ -2967,10 +3094,13 @@ impl eframe::App for VoiceApp {
 
         if !self.window_styled {
             self.window_styled = true;
-            match win::make_no_activate(win::WINDOW_TITLE) {
+            match win::make_no_activate(win::WINDOW_TITLE, self.always_on_top) {
                 Ok(hwnd) => {
                     self.hwnd = Some(hwnd);
-                    self.log_app(&format!("window styled: hwnd=0x{hwnd:X} exstyle=NOACTIVATE|TOOLWINDOW"));
+                    self.log_app(&format!(
+                        "window styled: hwnd=0x{hwnd:X} exstyle=NOACTIVATE|{}",
+                        if self.always_on_top { "TOOLWINDOW" } else { "APPWINDOW" }
+                    ));
                 }
                 Err(e) => {
                     self.log_app(&format!("window style failed: {e}"));
@@ -2981,8 +3111,12 @@ impl eframe::App for VoiceApp {
         // winit may overwrite the extended style with its cached flags; keep our bits applied.
         if let Some(h) = self.hwnd {
             if self.frames < 180 || self.frames % 30 == 0 {
-                if win::ensure_no_activate(h) {
-                    self.log_app(&format!("re-applied NOACTIVATE|TOOLWINDOW exstyle at frame {}", self.frames));
+                if win::ensure_no_activate(h, self.always_on_top) {
+                    self.log_app(&format!(
+                        "re-applied NOACTIVATE|{} exstyle at frame {}",
+                        if self.always_on_top { "TOOLWINDOW" } else { "APPWINDOW" },
+                        self.frames
+                    ));
                 }
             }
         }

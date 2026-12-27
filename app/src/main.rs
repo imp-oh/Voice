@@ -390,6 +390,7 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string());
     let default_speak_ref_text = cfg_val.get("speak_ref_text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let default_always_on_top = cfg_val.get("always_on_top").and_then(|v| v.as_bool()).unwrap_or(true);
     let default_kokoro_voice_idx = cfg_val.get("kokoro_voice_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let default_download_source = cfg_val
         .get("download_source")
@@ -424,6 +425,7 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         default_speak_custom,
         default_speak_ref_wav,
         default_speak_ref_text,
+        default_always_on_top,
         default_tts_engine,
         default_kokoro_voice_idx,
         default_cosyvoice_dir: cosyvoice_dir,
@@ -447,7 +449,11 @@ fn run_gui(cli: Cli, root: PathBuf) -> eframe::Result {
         .with_resizable(false)
         .with_decorations(false)
         .with_transparent(true)
-        .with_always_on_top()
+        .with_window_level(if default_always_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        })
         .with_icon(std::sync::Arc::new(egui::IconData {
             rgba: ICON_RGBA.to_vec(),
             width: 256,
