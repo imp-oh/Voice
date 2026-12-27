@@ -102,6 +102,8 @@ pub enum UiEvent {
     TtsError { id: Option<u64>, error: String },
     /// Playback drained the utterance completely.
     SpeakFinished { id: u64 },
+    /// Playback entered/left its prebuffer or low-water pause state.
+    PlaybackBuffering { id: u64, buffering: bool, buffered_ms: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

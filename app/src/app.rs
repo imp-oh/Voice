@@ -312,6 +312,7 @@ pub struct VoiceApp {
     speak_id: u64,
     speak_text: String,
     speak_state: SpeakState,
+    speak_buffering: bool,
     settings_tab: SettingsTab,
     speak_speed: f32,
     speak_voice_idx: usize,
@@ -450,6 +451,7 @@ impl VoiceApp {
             speak_id: 0,
             speak_text: String::new(),
             speak_state: SpeakState::Idle,
+            speak_buffering: false,
             settings_tab: SettingsTab::Dictation,
             speak_speed,
             speak_voice_idx,
@@ -701,6 +703,7 @@ impl VoiceApp {
                         if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
                             self.speak_state = SpeakState::Stopped;
                         }
+                        self.speak_buffering = false;
                         if let Some(pb) = &self.playback {
                             pb.stop();
                         }
@@ -711,6 +714,7 @@ impl VoiceApp {
                         if matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
                             self.speak_state = SpeakState::Stopped;
                         }
+                        self.speak_buffering = false;
                         self.tts_started = false;
                         self.tts_tx = None;
                     }
@@ -741,6 +745,7 @@ impl VoiceApp {
                 if id.map(|x| x == self.speak_id).unwrap_or(true) {
                     self.set_banner(format!("语音合成失败：{error}"));
                     self.speak_state = SpeakState::Stopped;
+                    self.speak_buffering = false;
                     if let Some(pb) = &self.playback {
                         pb.stop();
                     }
@@ -749,7 +754,16 @@ impl VoiceApp {
             UiEvent::SpeakFinished { id } => {
                 if id == self.speak_id && self.speak_state == SpeakState::Speaking {
                     self.speak_state = SpeakState::Done;
+                    self.speak_buffering = false;
                     self.log_app(&format!("speech finished id={id}"));
+                }
+            }
+            UiEvent::PlaybackBuffering { id, buffering, buffered_ms } => {
+                if id == self.speak_id && matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking) {
+                    self.speak_buffering = buffering;
+                    self.log_app(&format!(
+                        "playback buffer id={id} buffering={buffering} buffered_ms={buffered_ms}"
+                    ));
                 }
             }
             UiEvent::TtsDirPicked { engine, path } => {
@@ -1039,6 +1053,7 @@ impl VoiceApp {
         let id = self.speak_id;
         self.speak_text = text.clone();
         self.speak_state = SpeakState::Loading;
+        self.speak_buffering = false;
         self.panel = Some(Panel::Speak);
         let speed = self.speak_speed.clamp(0.5, 1.5);
         if let Some(pb) = &self.playback {
@@ -1435,6 +1450,7 @@ impl VoiceApp {
         if self.speak_state != SpeakState::Idle {
             self.speak_state = SpeakState::Stopped;
         }
+        self.speak_buffering = false;
         self.log_app(&format!("speak stop ({why})"));
     }
 
@@ -1812,7 +1828,13 @@ impl VoiceApp {
                             ("语音模型加载中…".to_string(), SF_SECONDARY)
                         }
                     }
-                    SpeakState::Speaking => (format!("朗读中 · {n} 字"), ORANGE),
+                    SpeakState::Speaking => {
+                        if self.speak_buffering {
+                            ("缓冲中 · 等待缓存".to_string(), SF_SECONDARY)
+                        } else {
+                            (format!("朗读中 · {n} 字"), ORANGE)
+                        }
+                    }
                     SpeakState::Done => (format!("朗读完成 · {n} 字"), SF_SWITCH_ON),
                     SpeakState::Stopped => ("已停止".to_string(), SF_SECONDARY),
                 };

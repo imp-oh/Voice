@@ -87,6 +87,69 @@ impl LinearResampler {
     }
 }
 
+/// Start playback only after this much audio is buffered, like a streaming video.
+const PREBUFFER_SECS: f64 = 1.5;
+/// Pause (hold queued audio and emit silence) if the buffer drops below this while streaming.
+const LOW_WATER_SECS: f64 = 0.35;
+/// Resume from a rebuffer once this much audio has accumulated again.
+const RESUME_SECS: f64 = 1.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BufferPhase {
+    /// Waiting for the initial prebuffer (or end-of-utterance) before first sound.
+    Initial,
+    /// Playing buffered audio.
+    Playing,
+    /// Ran low on audio mid-stream; paused until `RESUME_SECS` accumulates.
+    Rebuffering,
+}
+
+struct BufferGate {
+    phase: BufferPhase,
+}
+
+impl BufferGate {
+    fn new() -> Self {
+        Self { phase: BufferPhase::Initial }
+    }
+
+    fn reset(&mut self) {
+        self.phase = BufferPhase::Initial;
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.phase != BufferPhase::Playing
+    }
+
+    /// Advance the gate using the queued audio duration and end-of-stream flag.
+    /// Returns true when samples should be emitted, false to hold silence with queue intact.
+    fn should_play(&mut self, queued_frames: usize, out_sr: u32, ending: bool) -> bool {
+        let buffered_s = queued_frames as f64 / out_sr.max(1) as f64;
+        if ending {
+            self.phase = BufferPhase::Playing;
+            return true;
+        }
+        match self.phase {
+            BufferPhase::Initial => {
+                if buffered_s >= PREBUFFER_SECS {
+                    self.phase = BufferPhase::Playing;
+                }
+            }
+            BufferPhase::Playing => {
+                if buffered_s < LOW_WATER_SECS {
+                    self.phase = BufferPhase::Rebuffering;
+                }
+            }
+            BufferPhase::Rebuffering => {
+                if buffered_s >= RESUME_SECS {
+                    self.phase = BufferPhase::Playing;
+                }
+            }
+        }
+        self.phase == BufferPhase::Playing
+    }
+}
+
 fn build_output<T>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -104,6 +167,8 @@ where
     let mut cur_src_sr = out_sr;
     let mut speed: f32 = 1.0;
     let mut rs = LinearResampler::new(out_sr, out_sr);
+    let mut gate = BufferGate::new();
+    let mut reported: Option<(u64, bool)> = None;
     let stream = device
         .build_output_stream::<T, _, _>(
             config,
@@ -111,12 +176,18 @@ where
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
                         PlayCmd::Play { id, sample_rate, samples } => {
-                            if id != cur_id || sample_rate != cur_src_sr {
-                                if id != cur_id {
+                            if id != cur_id {
+                                if cur_id != 0 {
                                     end_id = None;
                                     queue.clear();
                                 }
+                                gate.reset();
+                                reported = None;
                                 cur_id = id;
+                                cur_src_sr = sample_rate;
+                                rs = LinearResampler::new(sample_rate, out_sr);
+                                rs.set_speed(speed);
+                            } else if sample_rate != cur_src_sr {
                                 cur_src_sr = sample_rate;
                                 rs = LinearResampler::new(sample_rate, out_sr);
                                 rs.set_speed(speed);
@@ -132,6 +203,8 @@ where
                             cur_id = 0;
                             end_id = None;
                             queue.clear();
+                            gate.reset();
+                            reported = None;
                         }
                         PlayCmd::SetSpeed(s) => {
                             speed = s.clamp(0.5, 1.5);
@@ -139,16 +212,40 @@ where
                         }
                     }
                 }
+                let ending = cur_id != 0 && end_id == Some(cur_id);
+                let playing = if cur_id == 0 {
+                    false
+                } else {
+                    gate.should_play(queue.len(), out_sr, ending)
+                };
+                if cur_id != 0 {
+                    let waiting = gate.is_waiting();
+                    if reported != Some((cur_id, waiting)) {
+                        reported = Some((cur_id, waiting));
+                        let buffered_ms =
+                            (queue.len() as u64 * 1000 / out_sr.max(1) as u64) as u32;
+                        let _ = ui_tx.send(UiEvent::PlaybackBuffering {
+                            id: cur_id,
+                            buffering: waiting,
+                            buffered_ms,
+                        });
+                    }
+                }
                 let ch = channels.max(1);
                 for frame in data.chunks_mut(ch) {
-                    let s = queue.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                    let s = if playing { queue.pop_front().unwrap_or(0.0) } else { 0.0 }
+                        .clamp(-1.0, 1.0);
                     for slot in frame.iter_mut() {
                         *slot = <T as FromSample<f32>>::from_sample_(s);
                     }
                 }
                 if cur_id != 0 && end_id == Some(cur_id) && queue.is_empty() {
+                    let finished_id = cur_id;
                     end_id = None;
-                    let _ = ui_tx.send(UiEvent::SpeakFinished { id: cur_id });
+                    cur_id = 0;
+                    gate.reset();
+                    reported = None;
+                    let _ = ui_tx.send(UiEvent::SpeakFinished { id: finished_id });
                 }
             },
             move |err| eprintln!("[playback] output stream error: {err}"),
@@ -183,6 +280,25 @@ pub fn spawn_playback(ui_tx: Sender<UiEvent>) -> Result<PlaybackHandle, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_gate_prebuffers_then_holds_and_resumes() {
+        let sr = 1000;
+        let mut gate = BufferGate::new();
+        assert!(gate.is_waiting());
+        assert!(!gate.should_play(1000, sr, false), "1.0s < 1.5s prebuffer");
+        assert!(!gate.should_play(1499, sr, false));
+        assert!(gate.should_play(1500, sr, false), "prebuffer reached");
+        assert!(!gate.is_waiting());
+        assert!(gate.should_play(350, sr, false), "just above low water keeps playing");
+        assert!(!gate.should_play(349, sr, false), "below low water enters rebuffer");
+        assert!(gate.is_waiting());
+        assert!(!gate.should_play(999, sr, false), "rebuffer waits for resume target");
+        assert!(gate.should_play(1000, sr, false), "resumes at 1.0s");
+        gate.reset();
+        assert!(!gate.should_play(0, sr, false));
+        assert!(gate.should_play(0, sr, true), "end-of-stream releases buffered tail immediately");
+    }
 
     #[test]
     fn set_speed_changes_output_size_in_place() {
