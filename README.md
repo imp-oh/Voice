@@ -1,12 +1,12 @@
-# Voice Studio · 实时语音听写胶囊
+# Voice · 实时语音听写胶囊
 
-<p align="center"><img src="docs/icon.png" alt="Voice Studio icon" width="112"></p>
+<p align="center"><img src="docs/icon.png" alt="Voice icon" width="112"></p>
 
 一个用 **Rust GUI (eframe/egui)** 写的、常驻悬浮的语音听写工具：一条 540×84 的胶囊悬浮条，
 把光标放进任意输入框，点麦克风或按快捷键说话，**定稿文字会自动打到你正在输入的地方**；
 识别由本地 **Qwen3-ASR-1.7B**（NVIDIA GPU / CUDA）完成，全程离线，音频不出本机。
 
-<p align="center"><img src="docs/screenshot.png" alt="Voice Studio overview" width="760"></p>
+<p align="center"><img src="docs/screenshot.png" alt="Voice overview" width="760"></p>
 
 <p align="center">
   <img src="docs/screenshots/pill-idle.png" alt="待机胶囊" width="400">
@@ -30,6 +30,7 @@
   - 预交上屏：默认 `Ctrl+Alt+Enter`，聆听中随时把当前 interim 文字立刻填入光标处，该句定稿后不再重复注入。
   - 朗读选中文字：默认 `Ctrl+Alt+R`，把当前选中的文字（或剪贴板文本）送去语音播报。
   - 设置里的快捷键字段直接点击后**按键盘录制新组合**（需含 Ctrl 或 Alt，Esc 或点别处取消），立即重新注册。
+  - 热键开关与录制好的组合会保存到 `.voice-studio.json` 的 `hotkeys` 字段，重启自动恢复；已保存/录制的组合在注册失败时不会被自动覆盖，只有内置默认组合被其他程序占用时才会自动回退。
 - **语音播报（朗读选中文字）**：在任意应用选中文字后按朗读热键（默认 `Ctrl+Alt+R`，设置里可开关/按键录制），自动复制选中文本（用模拟 Ctrl+C 抓取并还原原剪贴板；没选中时回退读剪贴板），胶囊展开「朗读条」显示文本与状态，朗读条上可直接用紧凑的**语速下拉**（0.50×–1.50×）切换播放倍率，并与「暂停朗读 / 继续朗读 / 从头重读 / 关闭」按钮放在同一行；切换是**在播放基础上直接改播放倍率**（保持当前进度，不重新合成、不从头重播）。播放中点击「暂停朗读」会立即冻结当前播放队列并挂起语音边车当前句的生成；在暂停状态点击「继续朗读」从**中断的精确采样位置**原样续播（不重新合成、不回开头），点击「从头重读」才会重新开始。由本地语音边车流式合成、边合成边播放，播放线程带 **1.5 秒预缓冲** 和 **低水位暂停/恢复**（缓存低于 0.35 秒时暂停消耗音频、等到缓存回到 1.0 秒再续播，音频合成结束时立即播完，朗读条显示「缓冲中 · 等待缓存」）；可在「播报」Tab 切换引擎：**CosyVoice2-0.5B**（默认，支持音色风格指令与参考音频克隆，首段约 2–3 秒）或轻量 **Kokoro-82M-v1.1-zh**（仅 327 MB，中文 4 女声 + 4 男声发音人，首音约 0.2 秒，适合追求低占用/快响应）；**朗读中（包括暂停状态）切换引擎或模型目录会延迟到本次朗读结束/停止后再生效**，不会打断当前音频或清空暂停进度，切到设置页后再点左侧小人也能回到暂停的朗读条继续朗读。长文本自动按句切片（中文约 54 字 / 英文约 110 字为上限，优先按句末标点切），首句准备好即开始播放，后续句子在后台继续合成；再次按朗读热键会打断当前朗读并朗读新选中的内容。
 - **设置面板**（Apple 风格分组卡片，深色 + 橙色主题）：顶部 **听写 / 播报 / 快捷键 / 模型** 四段式 Tab 切换。
   - **听写**：输入设备选择（默认「跟随系统默认（自动）」）、模型目录选择（文件夹选择器，选择后立即重启识别进程）、听写模式 / 自动回车 / 句末加空格开关；后台每 ~0.85 秒监听输入设备列表与 Windows 系统默认输入端点：蓝牙/耳机接入或断开时自动跟随新的系统默认麦克风（正在聆听时自动切换到新设备并重开采集流，旧设备消失且暂无可用设备时保持通话状态等待设备重新接入）；手动选中的设备在仍存在时保持不变，被拔出后自动回退到跟随默认模式，下拉中系统默认设备标有「系统默认」。**窗口**分组提供「始终置顶」开关（保存到 `.voice-studio.json`，关闭后窗口按普通窗口层级显示、可被其他应用遮挡并显示在任务栏/Alt+Tab，点击胶囊会自动升到普通窗口最前且不抢键盘焦点，之后点击其他软件会自动落回该软件下方；重新打开即可恢复置顶）。
@@ -47,8 +48,8 @@
 ### 直接运行打包产物
 
 ```text
-dist/VoiceStudio/
-  voice-studio.exe      ← release 版，内嵌图标
+dist/Voice/
+  Voice.exe      ← release 版，内嵌图标
   Start.bat             ← 双击启动
   icon.ico / icon.png
   asr/asr_worker.py     ← Python 边车
@@ -58,16 +59,16 @@ dist/VoiceStudio/
   README.md / LICENSE
 ```
 
-**复制到另一台电脑（无需安装 Python）**：把整个 `VoiceStudio` 文件夹（或 `VoiceStudio-win64.zip` 解压后的文件夹）复制过去，双击 `Start.bat` 即可；**只复制单个 `voice-studio.exe` 到任意目录（例如 `D:\AI\x\`）也可以**——首次启动会自动把内置的 `asr/asr_worker.py`、`asr/tts_worker.py`、`scripts/model_download.py`、`scripts/bootstrap_env.ps1`、`setup*.ps1` 与启动脚本释放到 exe 同级目录，并把该目录作为根目录（与当前工作目录无关）。所有脚本和下载路径都以 exe / 脚本所在目录解析，不依赖 `./` 或当前工作目录，也不要求目标电脑预装 Python。
+**复制到另一台电脑（无需安装 Python）**：把整个 `Voice` 文件夹（或 `Voice-win64.zip` 解压后的文件夹）复制过去，双击 `Start.bat` 即可；**只复制单个 `Voice.exe` 到任意目录（例如 `D:\AI\x\`）也可以**——首次启动会自动把内置的 `asr/asr_worker.py`、`asr/tts_worker.py`、`scripts/model_download.py`、`scripts/bootstrap_env.ps1`、`setup*.ps1` 与启动脚本释放到 exe 同级目录，并把该目录作为根目录（与当前工作目录无关）。所有脚本和下载路径都以 exe / 脚本所在目录解析，不依赖 `./` 或当前工作目录，也不要求目标电脑预装 Python。
 
 1. 打开齿轮 →「模型」→「运行环境」若显示「未安装（需 Python）」，点「**一键安装**」：自动把便携 Python 下载到 `runtime/python/` 并装好模型下载依赖（不用先装 Python）。
 2. 首次启动会自动在 exe 同级创建 `models/` 目录；点对应模型右侧「下载」，完成后点「使用」即可。模型统一下载到 `models/<模型名>/`（Qwen3-ASR-1.7B、Qwen3-ASR-0.6B、CosyVoice2-0.5B、Kokoro-82M-v1.1-zh…），直接打开该文件夹就能管理/备份/替换模型，无需手动记路径。
-3. 想在本机直接听写，再点「**安装听写**」（或在 VoiceStudio 目录运行 `scripts\setup.ps1`，脚本同样会自动获取便携 Python）。
+3. 想在本机直接听写，再点「**安装听写**」（或在程序目录运行 `scripts\setup.ps1`，脚本同样会自动获取便携 Python）。
 4. 想用语音播报（Kokoro-82M，推荐，仅 327 MB）：下载 Kokoro 模型后点「使用」之前，先在「运行环境」点「**安装朗读**」安装 Kokoro 依赖；装好后按 `Ctrl+Alt+R` 即可朗读选中文字。CosyVoice2 语音克隆所需完整运行时（含 CosyVoice 源码）请运行 `scripts\setup-tts.ps1`（需要 Git 与 NVIDIA 显卡）。
 
 - 边车 Python 查找顺序：`VOICE_STUDIO_PYTHON` / `VOICE_STUDIO_TTS_PYTHON` 环境变量 → 项目根 `.venv`（朗读为 `.venv-tts`）→ 便携运行时 `runtime/python/python.exe` → PATH 里的 `python`。
 - 便携环境由 `scripts/bootstrap_env.ps1` 安装：默认 `-Component download`（仅下载依赖），`-Component asr`（加装 `qwen-asr` + CUDA PyTorch），`-Component tts`（加装 Kokoro 朗读依赖），`-Component all`（下载 + 听写 + Kokoro 朗读）；从 NuGet 官方源下载 Python 3.12.8（含 pip/venv），失败自动尝试备用源，pip 安装失败自动切换 PyPI 镜像。
-- 压缩包：`dist/VoiceStudio-win64.zip`（不含模型与 Python 运行时；首次使用时由应用内按钮安装便携运行时，或直接复制开发机的 `.venv`/`runtime` 目录）。
+- 压缩包：`dist/Voice-win64.zip`（不含模型与 Python 运行时；首次使用时由应用内按钮安装便携运行时，或直接复制开发机的 `.venv`/`runtime` 目录）。
 
 ### 源码运行
 
@@ -99,7 +100,7 @@ scripts\start.ps1            # 或 scripts\start.ps1 -Release；或 cd app; carg
 
 ## 一键安装与语音播报环境
 
-**整套工具一次安装**（Python 边车环境 + 模型下载；在 VoiceStudio 目录打开 PowerShell 后执行，脚本内部全部使用绝对路径，无需预装 Python）：
+**整套工具一次安装**（Python 边车环境 + 模型下载；在程序目录打开 PowerShell 后执行，脚本内部全部使用绝对路径，无需预装 Python）：
 
 ```powershell
 # ASR 1.7B + 运行环境；加 -WithReadAloud 同时安装 CosyVoice2 + Kokoro 朗读环境与模型；-AsrModel 0.6B 可选更小识别模型
@@ -161,7 +162,7 @@ scripts\bootstrap_env.ps1 -Component all       # 下载 + 听写 + Kokoro 朗读
 ## 架构
 
 ```text
-┌────────────── voice-studio.exe (Rust, eframe/egui) ──────────────┐
+┌────────────── Voice.exe (Rust, eframe/egui) ──────────────┐
 │  cpal 麦克风采集 ──► 重采样 16 kHz ──► 能量 VAD 切句 ──► 任务槽    │
 │        ▲                                  │ partial(0.75s)/final   │
 │        │ --wav 回放线程                    ▼                        │
@@ -196,7 +197,7 @@ cargo run -- --probe-wav ..\asr\samples\asr_zh.wav --capture-out out.wav
 - interim 为“对当前整句反复重解码”的结果，短句或吞字时可能抖动，定稿以 final 为准。
 - 默认 `cuda:0`；纯 CPU 机器暂未在 GUI 中提供 device 切换。
 - 蓝牙免提耳麦偶尔出现瞬时 buffer underrun，仅记日志一次，不弹提示。
-- 模型不随仓库/压缩包分发，但 Python 环境无需用户预装：应用「模型 → 运行环境」提供「一键安装」（便携 Python + 下载依赖）、「安装听写」（再加 qwen-asr/CUDA PyTorch）与「安装朗读」（再加 Kokoro 朗读依赖），`scripts/setup.ps1` 也会在无系统 Python 时自动使用便携运行时；模型在应用「模型」Tab 内一键下载（也支持 ModelScope/HuggingFace/自定义地址）。打包版以 exe 所在目录为根，首次启动即在 exe 同级自动创建 `models/`，一切脚本与模型均从该目录解析，模型统一下载到 `models/<模型名>/`（仓库开发时 `models/` 经由链接指向 `dist/VoiceStudio/models/`）；zip 不包含模型与运行时。
+- 模型不随仓库/压缩包分发，但 Python 环境无需用户预装：应用「模型 → 运行环境」提供「一键安装」（便携 Python + 下载依赖）、「安装听写」（再加 qwen-asr/CUDA PyTorch）与「安装朗读」（再加 Kokoro 朗读依赖），`scripts/setup.ps1` 也会在无系统 Python 时自动使用便携运行时；模型在应用「模型」Tab 内一键下载（也支持 ModelScope/HuggingFace/自定义地址）。打包版以 exe 所在目录为根，首次启动即在 exe 同级自动创建 `models/`，一切脚本与模型均从该目录解析，模型统一下载到 `models/<模型名>/`（仓库开发时 `models/` 经由链接指向 `dist/Voice/models/`）；zip 不包含模型与运行时。
 - 部分网络无法直连 `huggingface.co`，下载器会自动回退到 `hf-mirror.com`；若两者都不可用请改用 ModelScope 源。
 - Kokoro 不支持 CosyVoice2 的自然语言风格指令与参考音频克隆（只能选发音人）；Kokoro 的英文发音依赖 espeak-ng 回退，中英混读质量不如纯中文。
 - 参考音频克隆支持 soundfile 可解码的 **wav / flac / ogg / mp3**（`soundfile 0.14 + libsndfile 1.2.2` 已实测可直接读 24 kHz MP3；m4a/aac 仍不支持，如需可先用 ffmpeg 转 wav/mp3），需 ≥16 kHz、≤30 秒；参考音频很短或没有对应文字时相似度会下降，建议 6–20 秒清晰单人语音并填写参考文字。参考音频首次使用会先提取特征（约数秒）然后缓存。

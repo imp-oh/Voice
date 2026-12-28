@@ -196,6 +196,7 @@ pub struct AppSettings {
     pub default_cosyvoice_dir: PathBuf,
     pub default_kokoro_dir: PathBuf,
     pub default_download_source: String,
+    pub default_hotkeys: win::HotkeyConfig,
     pub models_dir: PathBuf,
     pub root_dir: PathBuf,
     pub download_script: PathBuf,
@@ -397,8 +398,18 @@ impl VoiceApp {
         let kokoro_dir = settings.default_kokoro_dir.clone();
         let download_source = DownloadSource::from_str(&settings.default_download_source);
         let model_dir = settings.worker.model_dir.clone();
+        let hotkey_cfg = settings.default_hotkeys.clone();
+        let default_hotkeys = win::initial_hotkey_config();
+        // Only untouched built-in defaults may auto-fallback when occupied; a shortcut
+        // explicitly saved by the user is always registered verbatim and never overwritten.
+        let hotkey_auto_fallback =
+            hotkey_cfg.toggle.mods == default_hotkeys.toggle.mods && hotkey_cfg.toggle.vk == default_hotkeys.toggle.vk;
+        let hotkey_commit_auto_fallback = hotkey_cfg.commit.mods == default_hotkeys.commit.mods
+            && hotkey_cfg.commit.vk == default_hotkeys.commit.vk;
+        let hotkey_speak_auto_fallback =
+            hotkey_cfg.speak.mods == default_hotkeys.speak.mods && hotkey_cfg.speak.vk == default_hotkeys.speak.vk;
         asr::spawn_asr_thread(1, worker_cfg.clone(), slot.clone(), ui_tx.clone());
-        let hotkey = win::spawn_hotkey_controller(ui_tx.clone(), win::initial_hotkey_config());
+        let hotkey = win::spawn_hotkey_controller(ui_tx.clone(), hotkey_cfg.clone());
 
         let app_log = settings.app_log.as_ref().and_then(|p| {
             if let Some(parent) = p.parent() {
@@ -473,19 +484,19 @@ impl VoiceApp {
             raised_above_foreground: false,
             drag_anchor: None,
             hotkey,
-            hotkey_cfg: win::initial_hotkey_config(),
-            hotkey_auto_fallback: true,
+            hotkey_cfg,
+            hotkey_auto_fallback,
             hotkey_fallback_idx: 0,
             hotkey_ok: false,
             hotkey_detail: String::new(),
-            hotkey_commit_auto_fallback: true,
+            hotkey_commit_auto_fallback,
             hotkey_commit_fallback_idx: 0,
             hotkey_commit_ok: false,
             hotkey_commit_detail: String::new(),
             capturing_hotkey: None,
             capture_hint: None,
             capture_prev_fg: 0,
-            hotkey_speak_auto_fallback: true,
+            hotkey_speak_auto_fallback,
             hotkey_speak_fallback_idx: 0,
             hotkey_speak_ok: false,
             hotkey_speak_detail: String::new(),
@@ -1711,6 +1722,11 @@ impl VoiceApp {
         self.persist_config("kokoro_voice_idx", serde_json::json!(self.kokoro_voice_idx));
     }
 
+    fn save_hotkey_settings(&mut self) {
+        let cfg = win::hotkey_config_to_json(&self.hotkey_cfg);
+        self.persist_config("hotkeys", cfg);
+    }
+
     fn change_speak_speed(&mut self, speed: f32) {
         let speed = (speed.clamp(0.5, 1.5) * 100.0).round() / 100.0;
         if (self.speak_speed - speed).abs() < 1e-4 {
@@ -1803,10 +1819,11 @@ impl VoiceApp {
         if self.capture_prev_fg == 0 {
             self.capture_prev_fg = win::foreground_window();
         }
-        // temporarily release both global hotkeys so the pressed combo is recorded, not swallowed
+        // temporarily release all global hotkeys so the pressed combo is recorded, not swallowed
         let mut quiet = self.hotkey_cfg.clone();
         quiet.toggle.enabled = false;
         quiet.commit.enabled = false;
+        quiet.speak.enabled = false;
         self.hotkey.update(quiet);
         let focused = self.hwnd.map(win::focus_window).unwrap_or(false);
         self.log_app(&format!("hotkey capture start kind={kind:?} focused={focused}"));
@@ -2165,7 +2182,7 @@ impl VoiceApp {
             self.settings.wav.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
         ));
         lines.push(format!("call_button={}", if self.call_active { "挂断" } else { "呼叫" }));
-        lines.push("labels=Voice Studio|消息|历史|复制|清空|输入设备|刷新|退出应用|听写模式（定稿文字输入到光标所在窗口）|自动回车|句末加空格|全局热键|已注册|已关闭|还没有消息".to_string());
+        lines.push("labels=Voice|消息|历史|复制|清空|输入设备|刷新|退出应用|听写模式（定稿文字输入到光标所在窗口）|自动回车|句末加空格|全局热键|已注册|已关闭|还没有消息".to_string());
         lines.push(format!("history_count={}", self.history.len()));
         for (i, h) in self.history.iter().enumerate() {
             lines.push(format!("history[{i}]={} | {} | {:.1}s | {}", h.text, h.language, h.duration_s, h.at));
@@ -2499,6 +2516,7 @@ impl VoiceApp {
                     }
                     ui.memory_mut(|m| m.surrender_focus(id));
                     self.end_hotkey_capture(&format!("captured kind={kind:?} label={label} mods=0x{mods:X} vk=0x{vk:X}"));
+                    self.save_hotkey_settings();
                 } else if need_mod {
                     self.capture_hint = Some("需同时按住 Ctrl 或 Alt".to_string());
                 }
@@ -3303,22 +3321,25 @@ impl VoiceApp {
             self.end_hotkey_capture("click elsewhere");
         }
         if let Some(on) = toggle_hotkey_to {
-            self.hotkey_auto_fallback = on;
+            self.hotkey_auto_fallback = false;
             self.hotkey_detail = String::new();
             self.hotkey.update(self.hotkey_cfg.clone());
             self.log_app(&format!("hotkey toggle enabled={on} label={}", self.hotkey_cfg.toggle.label));
+            self.save_hotkey_settings();
         }
         if let Some(on) = toggle_commit_to {
-            self.hotkey_commit_auto_fallback = on;
+            self.hotkey_commit_auto_fallback = false;
             self.hotkey_commit_detail = String::new();
             self.hotkey.update(self.hotkey_cfg.clone());
             self.log_app(&format!("commit hotkey toggle enabled={on} label={}", self.hotkey_cfg.commit.label));
+            self.save_hotkey_settings();
         }
         if let Some(on) = toggle_speak_to {
-            self.hotkey_speak_auto_fallback = on;
+            self.hotkey_speak_auto_fallback = false;
             self.hotkey_speak_detail = String::new();
             self.hotkey.update(self.hotkey_cfg.clone());
             self.log_app(&format!("speak hotkey toggle enabled={on} label={}", self.hotkey_cfg.speak.label));
+            self.save_hotkey_settings();
         }
         if do_quit {
             self.log_app("quit requested from settings panel");

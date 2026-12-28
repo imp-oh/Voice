@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Download ASR / TTS models from ModelScope or HuggingFace into <app>/models.
 
-Invoked by the Voice Studio GUI (always with absolute paths) and usable from the CLI.
+Invoked by the Voice GUI (always with absolute paths) and usable from the CLI.
 Without --models-dir the target defaults to the models/ folder next to the scripts/
 directory (i.e. the app folder), independent of the current working directory.
 Progress is reported as JSON lines on stdout; library banners / tqdm output go to stderr.
@@ -159,7 +159,7 @@ def download_huggingface(repo, target, endpoint=None, allow=None):
 def fetch_url_to_file(url, dst, progress_cb=None):
     import requests
     tmp = dst + ".part"
-    with requests.get(url, stream=True, timeout=60, headers={"User-Agent": "VoiceStudio/1.0"}) as r:
+    with requests.get(url, stream=True, timeout=60, headers={"User-Agent": "Voice/1.0"}) as r:
         r.raise_for_status()
         total = int(r.headers.get("Content-Length") or 0)
         done = 0
@@ -213,7 +213,7 @@ def download_direct(url, models_dir):
     dl_dir = os.path.join(models_dir, ".downloads")
     os.makedirs(dl_dir, exist_ok=True)
     with requests.get(url, stream=True, timeout=60, allow_redirects=True,
-                      headers={"User-Agent": "VoiceStudio/1.0"}) as r:
+                      headers={"User-Agent": "Voice/1.0"}) as r:
         r.raise_for_status()
         fname = ""
         cd = r.headers.get("Content-Disposition", "")

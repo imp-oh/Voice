@@ -1,4 +1,4 @@
-﻿# One-shot Windows setup for Voice Studio: Python sidecars + local models.
+﻿# One-shot Windows setup for Voice: Python sidecars + local models.
 # Paths are resolved from this script's own folder, so it works from any cwd
 # (and on a machine with no Python: a portable Python runtime is installed automatically).
 #   .\scripts\setup.ps1                       # ASR 1.7B + runtime
@@ -36,13 +36,13 @@ if (Test-Path $venvPy) {
 } else {
     $sys = Get-SystemPython
     if ($sys) {
-        Write-Host "[voice-studio] 创建 .venv …"
+        Write-Host "[Voice] 创建 .venv …"
         & $sys -m venv --system-site-packages $venv
         if ($LASTEXITCODE -ne 0) { throw "创建 .venv 失败（$sys）" }
         $py = $venvPy
     } else {
         # No usable system Python: install the portable runtime + ASR deps directly.
-        Write-Host "[voice-studio] 未检测到系统 Python，安装便携 Python 运行环境 …"
+        Write-Host "[Voice] 未检测到系统 Python，安装便携 Python 运行环境 …"
         & powershell -NoProfile -ExecutionPolicy Bypass -File $bootstrap -Root $Root -Component asr
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $runtimePy)) {
             throw "便携 Python 运行环境安装失败，请查看上方输出后重试"
@@ -73,4 +73,4 @@ if ($WithReadAloud) {
         if ($LASTEXITCODE -ne 0) { throw "Kokoro 模型下载失败" }
     }
 }
-Write-Output "Voice Studio setup complete. Start with: $(Join-Path $Root 'Start.bat')"
+Write-Output "Voice setup complete. Start with: $(Join-Path $Root 'Start.bat')"

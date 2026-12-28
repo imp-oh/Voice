@@ -82,7 +82,7 @@ fn parse_cli(args: Vec<String>) -> Cli {
     cli
 }
 
-/// Python sidecars and helper scripts baked into the exe so copying just voice-studio.exe to
+/// Python sidecars and helper scripts baked into the exe so copying just Voice.exe to
 /// another folder (or another PC) still works: they are written next to the exe on startup.
 const BUNDLED_ASSETS: &[(&str, &[u8])] = &[
     ("asr/asr_worker.py", include_bytes!("../../asr/asr_worker.py")),
@@ -467,6 +467,7 @@ fn run_gui(cli: Cli, root: PathBuf, startup_warnings: Vec<String>) -> eframe::Re
         .filter(|s| *s == "modelscope" || *s == "huggingface")
         .unwrap_or("modelscope")
         .to_string();
+    let default_hotkeys = win::hotkey_config_from_json(cfg_val.get("hotkeys"));
     let cosyvoice_root = root.join("tts").join("CosyVoice");
     let tts_cfg = TtsConfig {
         python: resolve_tts_python(&root),
@@ -500,6 +501,7 @@ fn run_gui(cli: Cli, root: PathBuf, startup_warnings: Vec<String>) -> eframe::Re
         default_cosyvoice_dir: cosyvoice_dir,
         default_kokoro_dir: kokoro_dir,
         default_download_source,
+        default_hotkeys,
         models_dir,
         root_dir: root.clone(),
         download_script: root.join("scripts").join("model_download.py"),

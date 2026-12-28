@@ -1,5 +1,5 @@
 ﻿# Installs a self-contained portable Python runtime into <Root>\runtime\python
-# and the packages needed by Voice Studio. Works on machines with no Python,
+# and the packages needed by Voice. Works on machines with no Python,
 # no pip and no admin rights (PowerShell 5.1 + internet only).
 #
 #   .\scripts\bootstrap_env.ps1                      # downloader runtime (portable Python + modelscope/hf)
@@ -64,7 +64,7 @@ function Download-File([string]$Url, [string]$OutFile) {
     try {
         if (Test-Path $OutFile) { Remove-Item -Force $OutFile -ErrorAction SilentlyContinue }
         $wc = New-Object System.Net.WebClient
-        $wc.Headers.Add("User-Agent", "VoiceStudio/1.0")
+        $wc.Headers.Add("User-Agent", "Voice/1.0")
         $wc.DownloadFile($Url, $OutFile)
         if ((Test-Path $OutFile) -and ((Get-Item $OutFile).Length -ge 100000)) { $ok = $true }
     } catch {

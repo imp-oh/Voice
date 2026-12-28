@@ -15,7 +15,7 @@ use std::sync::mpsc::Sender;
 
 use crate::bus::{HotkeyKind, UiEvent};
 
-pub const WINDOW_TITLE: &str = "Voice Studio";
+pub const WINDOW_TITLE: &str = "Voice";
 
 // Virtual-key / modifier values (kept platform-independent so they are usable in const tables).
 pub const MOD_ALT_VAL: u32 = 0x0001;
@@ -46,7 +46,7 @@ pub const DEFAULT_SPEAK: &[(&str, u32, u32)] = &[
     ("Ctrl+Alt+Shift+R", MOD_CONTROL_VAL | MOD_ALT_VAL | MOD_SHIFT_VAL, 0x52),
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotkeyBinding {
     pub enabled: bool,
     pub label: String,
@@ -54,7 +54,7 @@ pub struct HotkeyBinding {
     pub vk: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotkeyConfig {
     pub toggle: HotkeyBinding,
     pub commit: HotkeyBinding,
@@ -69,6 +69,56 @@ pub fn initial_hotkey_config() -> HotkeyConfig {
         toggle: HotkeyBinding { enabled: true, label: tl.to_string(), mods: tm, vk: tv },
         commit: HotkeyBinding { enabled: true, label: cl.to_string(), mods: cm, vk: cv },
         speak: HotkeyBinding { enabled: true, label: sl.to_string(), mods: sm, vk: sv },
+    }
+}
+
+fn hotkey_binding_to_json(b: &HotkeyBinding) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": b.enabled,
+        "label": b.label,
+        "mods": b.mods,
+        "vk": b.vk,
+    })
+}
+
+pub fn hotkey_config_to_json(cfg: &HotkeyConfig) -> serde_json::Value {
+    serde_json::json!({
+        "toggle": hotkey_binding_to_json(&cfg.toggle),
+        "commit": hotkey_binding_to_json(&cfg.commit),
+        "speak": hotkey_binding_to_json(&cfg.speak),
+    })
+}
+
+fn hotkey_binding_from_json(v: Option<&serde_json::Value>, default: &HotkeyBinding) -> HotkeyBinding {
+    let Some(obj) = v.and_then(|v| v.as_object()) else { return default.clone() };
+    let vk = obj
+        .get("vk")
+        .and_then(|v| v.as_u64())
+        .filter(|v| (1..=0xFF).contains(v))
+        .map(|v| v as u32);
+    let mods = obj.get("mods").and_then(|v| v.as_u64()).filter(|v| *v <= 0xF).map(|v| v as u32);
+    let (Some(mods), Some(vk)) = (mods, vk) else { return default.clone() };
+    let enabled = obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(default.enabled);
+    let label = obj
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default.label.clone());
+    HotkeyBinding { enabled, label, mods, vk }
+}
+
+/// Parses the saved `"hotkeys"` object from `.voice-studio.json`; missing or malformed
+/// bindings fall back to the built-in defaults individually, so one bad entry cannot
+/// wipe the other saved shortcuts.
+pub fn hotkey_config_from_json(v: Option<&serde_json::Value>) -> HotkeyConfig {
+    let defaults = initial_hotkey_config();
+    let Some(obj) = v.and_then(|v| v.as_object()) else { return defaults };
+    HotkeyConfig {
+        toggle: hotkey_binding_from_json(obj.get("toggle"), &defaults.toggle),
+        commit: hotkey_binding_from_json(obj.get("commit"), &defaults.commit),
+        speak: hotkey_binding_from_json(obj.get("speak"), &defaults.speak),
     }
 }
 
@@ -830,5 +880,33 @@ mod tests {
         assert_eq!(compose_inject_text(" 你好，世界。 ", false), "你好，世界。");
         assert_eq!(compose_inject_text("你好，世界。", true), "你好，世界。 ");
         assert_eq!(compose_inject_text("   ", true), "");
+    }
+
+    #[test]
+    fn hotkey_config_roundtrip_preserves_custom_bindings() {
+        let mut cfg = initial_hotkey_config();
+        cfg.toggle = HotkeyBinding { enabled: false, label: "Ctrl+2".into(), mods: MOD_CONTROL_VAL, vk: 0x32 };
+        cfg.commit = HotkeyBinding { enabled: true, label: "Ctrl+Shift+K".into(), mods: MOD_CONTROL_VAL | MOD_SHIFT_VAL, vk: 0x4B };
+        cfg.speak = HotkeyBinding { enabled: true, label: "Ctrl+Alt+R".into(), mods: MOD_CONTROL_VAL | MOD_ALT_VAL, vk: 0x52 };
+        let saved = hotkey_config_to_json(&cfg);
+        let loaded = hotkey_config_from_json(Some(&saved));
+        assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn hotkey_config_keeps_valid_entries_when_one_is_invalid() {
+        let saved = serde_json::json!({
+            "toggle": { "enabled": false, "label": "Ctrl+2", "mods": 2, "vk": 0x32 },
+            "commit": { "enabled": true, "label": "bad", "mods": 2, "vk": 0 },
+            "speak": { "enabled": true, "label": "Ctrl+Alt+R", "mods": 3, "vk": 0x52 }
+        });
+        let loaded = hotkey_config_from_json(Some(&saved));
+        let defaults = initial_hotkey_config();
+        assert_eq!(loaded.toggle.enabled, false);
+        assert_eq!(loaded.toggle.label, "Ctrl+2");
+        assert_eq!(loaded.toggle.vk, 0x32);
+        assert_eq!(loaded.commit, defaults.commit);
+        assert_eq!(loaded.speak, defaults.speak);
+        assert_eq!(hotkey_config_from_json(None), defaults);
     }
 }

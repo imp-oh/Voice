@@ -45,7 +45,7 @@ if (-not (Test-Path $venvPy)) {
     $basePy = Get-SystemPython
     if (-not $basePy) {
         if (-not (Test-Path $runtimePy)) {
-            Write-Host "[voice-studio] 未检测到系统 Python，安装便携 Python 运行环境 …"
+            Write-Host "[Voice] 未检测到系统 Python，安装便携 Python 运行环境 …"
             & powershell -NoProfile -ExecutionPolicy Bypass -File $bootstrap -Root $Root -Component download
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path $runtimePy)) { throw "便携 Python 运行环境安装失败" }
         }

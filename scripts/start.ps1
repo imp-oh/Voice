@@ -5,7 +5,7 @@
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root "voice-studio.exe"
+$exe = Join-Path $root "Voice.exe"
 $manifest = Join-Path $root "app\Cargo.toml"
 
 if (Test-Path $exe) {
@@ -15,7 +15,7 @@ if (Test-Path $exe) {
     exit $LASTEXITCODE
 }
 if (-not (Test-Path $manifest)) {
-    Write-Host "[voice-studio] 找不到 voice-studio.exe 或 app\Cargo.toml：$root"
+    Write-Host "[Voice] 找不到 Voice.exe 或 app\Cargo.toml：$root"
     exit 1
 }
 
