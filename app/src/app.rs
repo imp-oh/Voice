@@ -33,8 +33,10 @@ const SETTINGS_BODY_H: f32 = 462.0;
 const SETTINGS_TOTAL_H: f32 = 566.0; // 84 pill + 10 gap + 462 body + 10 bottom
 const SPEAK_BODY_H: f32 = 130.0;
 const SPEAK_TOTAL_H: f32 = 234.0; // 84 pill + 10 gap + 130 body + 10 bottom
-const MASCOT_FRAME_SIZE: usize = 192;
-static MASCOT_FRAMES_RGBA: &[u8] = include_bytes!("../mascot_frames_192.rgba");
+const MASCOT_ANIM_SIZE: usize = 144;
+const MASCOT_ANIM_FRAMES: usize = 16;
+const MASCOT_ANIM_MOODS: usize = 16;
+static MASCOT_ANIMS_RGBA: &[u8] = include_bytes!("../mascot_anims_144.rgba");
 
 const WINDOW_BG: Color32 = Color32::from_rgb(11, 12, 16);
 const PILL_BG: Color32 = Color32::from_rgb(23, 25, 31);
@@ -285,7 +287,9 @@ pub struct VoiceApp {
     level_smooth: f32,
     levels: Vec<f32>,
     time: f32,
-    mascot_tex: [egui::TextureHandle; 4],
+    mascot_anim_tex: Vec<egui::TextureHandle>,
+    mascot_cheer_until: Option<Instant>,
+    mascot_last_activity: Instant,
 
     banner: Option<(String, Instant)>,
     copied_tick: Option<Instant>,
@@ -373,7 +377,7 @@ impl VoiceApp {
     pub fn new(cc: &eframe::CreationContext<'_>, mut settings: AppSettings) -> Self {
         setup_style(&cc.egui_ctx);
         install_system_fonts(&cc.egui_ctx);
-        let mascot_tex = load_mascot_textures(&cc.egui_ctx);
+        let mascot_anim_tex = load_mascot_anim_textures(&cc.egui_ctx);
         let startup_warnings = std::mem::take(&mut settings.startup_warnings);
 
         let (ui_tx, ui_rx) = mpsc::channel();
@@ -452,7 +456,9 @@ impl VoiceApp {
             level_smooth: 0.0,
             levels: Vec::new(),
             time: 0.0,
-            mascot_tex,
+            mascot_anim_tex,
+            mascot_cheer_until: None,
+            mascot_last_activity: Instant::now(),
             banner: None,
             copied_tick: None,
             frames: 0,
@@ -551,6 +557,7 @@ impl VoiceApp {
     }
 
     fn handle_event(&mut self, ev: UiEvent) {
+        self.mascot_last_activity = Instant::now();
         match ev {
             UiEvent::Worker { gen, state } => {
                 if gen != self.worker_gen {
@@ -565,6 +572,7 @@ impl VoiceApp {
                 WorkerState::Ready { device, load_s, .. } => {
                     self.log_app(&format!("worker ready device={device} load_s={load_s:.2}"));
                     self.worker = Status::Ready { device, load_s };
+                    self.mascot_cheer_until = Some(Instant::now() + Duration::from_millis(2200));
                 }
                 WorkerState::Failed(e) => {
                     self.log_app(&format!("worker failed error={e:?}"));
@@ -647,6 +655,7 @@ impl VoiceApp {
                     match &outcome {
                         win::InjectOutcome::Injected { chars, target } => {
                             self.injected_count += 1;
+                            self.mascot_cheer_until = Some(Instant::now() + Duration::from_millis(1600));
                             self.log_app(&format!(
                                 "inject ok chars={chars} append_space={} auto_enter={} target={target:?}",
                                 self.append_space, self.auto_enter
@@ -893,6 +902,7 @@ impl VoiceApp {
                 self.download_stage = "下载完成".to_string();
                 self.download_error = None;
                 self.download_done = Some((target.clone(), Instant::now()));
+                self.mascot_cheer_until = Some(Instant::now() + Duration::from_millis(2200));
                 self.log_app(&format!(
                     "download done target={target} bytes={} elapsed_s={:.1}",
                     self.download_bytes,
@@ -921,6 +931,7 @@ impl VoiceApp {
                 self.env_running = false;
                 self.env_error = None;
                 self.env_done = Some(Instant::now());
+                self.mascot_cheer_until = Some(Instant::now() + Duration::from_millis(2200));
                 let p = PathBuf::from(&python);
                 if p.is_file() {
                     self.settings.download_python = p.clone();
@@ -3438,17 +3449,85 @@ impl VoiceApp {
         }
 
         // ---- waveform: independent audio feedback (orange -> yellow while listening, amber while reading) ----
+        let hover_any = r_drag.hovered()
+            || r_toggle.hovered()
+            || r_gear.hovered()
+            || r_chat.hovered()
+            || r_mic.hovered()
+            || r_hang.hovered();
+        if hover_any || ctx.input(|i| i.pointer.any_down() || i.pointer.any_click()) {
+            self.mascot_last_activity = Instant::now();
+        }
         let listening = self.call_active;
         let tts_active = matches!(self.speak_state, SpeakState::Loading | SpeakState::Speaking | SpeakState::Paused);
         let speaking = !listening && tts_active;
-        let mood = if listening {
-            MascotMood::Listening
-        } else if speaking {
+        let now = self.time;
+        let dragging = r_drag.dragged() || self.drag_anchor.is_some();
+        let speech_seen = self.active_utt.is_some()
+            || self.interim_utt.is_some()
+            || !self.interim.is_empty()
+            || self.level_smooth > 0.06;
+        let cheer = self.mascot_cheer_until.map_or(false, |t| Instant::now() < t);
+        let happy = self.speak_state == SpeakState::Done
+            || self.download_done.as_ref().map_or(false, |(_, t)| t.elapsed() < Duration::from_secs(5))
+            || self.env_done.map_or(false, |t| t.elapsed() < Duration::from_secs(5));
+        let settings_open = self.panel == Some(Panel::Settings);
+        let shy = settings_open
+            && self.tts_engine == TtsEngine::CosyVoice2
+            && self.settings_tab == SettingsTab::Speak
+            && self.speak_voice_idx == VOICE_CUSTOM_IDX;
+        let adjusting = self.capturing_hotkey.is_some()
+            || self.picking_tts_dir.is_some()
+            || self.picking_model
+            || self.picking_ref_audio
+            || (settings_open && !shy);
+        let idle_for = self.mascot_last_activity.elapsed().as_secs_f32();
+        let mut anim_time = now;
+        let mood = if dragging {
+            MascotMood::Surprised
+        } else if listening {
+            if cheer {
+                MascotMood::Cheer
+            } else if speech_seen {
+                MascotMood::ListeningFocused
+            } else {
+                MascotMood::Listening
+            }
+        } else if matches!(self.speak_state, SpeakState::Paused) {
+            MascotMood::Paused
+        } else if matches!(self.speak_state, SpeakState::Loading) {
+            MascotMood::Thinking
+        } else if matches!(self.speak_state, SpeakState::Speaking) {
             MascotMood::Speaking
+        } else if self.env_running
+            || self.download_running
+            || matches!(self.worker, Status::Loading)
+        {
+            MascotMood::Thinking
+        } else if matches!(self.worker, Status::Failed(_) | Status::Exited(_))
+            || (self.tts_started && matches!(self.tts_status, Status::Failed(_) | Status::Exited(_)))
+        {
+            MascotMood::Confused
+        } else if cheer {
+            MascotMood::Cheer
+        } else if happy {
+            MascotMood::Happy
+        } else if shy {
+            MascotMood::Shy
+        } else if adjusting {
+            MascotMood::Adjusting
+        } else if r_toggle.hovered() {
+            MascotMood::Wink
+        } else if idle_for >= 45.0 {
+            MascotMood::Dozing
+        } else if idle_for >= 20.0 {
+            MascotMood::Sleepy
+        } else if (now % 6.2) < 1.6 {
+            anim_time = now % 6.2;
+            MascotMood::Blink
         } else {
             MascotMood::Idle
         };
-        let now = self.time;
         let bars = 20usize;
         let bx0 = 94.0f32;
         let bx1 = 282.0f32;
@@ -3492,21 +3571,18 @@ impl VoiceApp {
         let toggle_hovered = r_toggle.hovered() || r_mic.hovered();
         let toggle_pressed = r_toggle.is_pointer_button_down_on() || r_mic.is_pointer_button_down_on();
         let (th, _, tp) = btn_state(ctx, "status_block", toggle_hovered, false, toggle_pressed);
-        let blink = mood == MascotMood::Idle && (now % 3.4) < 0.11;
-        let frame = match mood {
-            MascotMood::Idle => {
-                if blink {
-                    1
-                } else {
-                    0
-                }
-            }
-            MascotMood::Listening => 2,
-            MascotMood::Speaking => 3,
+        let span = 2 * MASCOT_ANIM_FRAMES - 2;
+        let raw_frame = (anim_time.max(0.0) * mood.anim_fps()) as usize;
+        let anim_frame = if mood.is_one_way() {
+            raw_frame % MASCOT_ANIM_FRAMES
+        } else {
+            let step = raw_frame % span;
+            if step < MASCOT_ANIM_FRAMES { step } else { span - step }
         };
+        let mascot_tex = &self.mascot_anim_tex[mood.index() * MASCOT_ANIM_FRAMES + anim_frame];
         draw_mascot(
             &painter,
-            &self.mascot_tex[frame],
+            mascot_tex,
             48.0,
             42.0,
             now,
@@ -4086,17 +4162,94 @@ fn hotkey_status(capturing: bool, hint: &Option<String>, enabled: bool, ok: bool
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MascotMood {
     Idle,
+    Blink,
     Listening,
+    ListeningFocused,
     Speaking,
+    Paused,
+    Thinking,
+    Confused,
+    Happy,
+    Cheer,
+    Wink,
+    Sleepy,
+    Dozing,
+    Adjusting,
+    Surprised,
+    Shy,
 }
 
-fn load_mascot_textures(ctx: &egui::Context) -> [egui::TextureHandle; 4] {
-    let bytes_per_frame = MASCOT_FRAME_SIZE * MASCOT_FRAME_SIZE * 4;
-    std::array::from_fn(|i| {
-        let slice = &MASCOT_FRAMES_RGBA[i * bytes_per_frame..(i + 1) * bytes_per_frame];
-        let img = egui::ColorImage::from_rgba_unmultiplied([MASCOT_FRAME_SIZE, MASCOT_FRAME_SIZE], slice);
-        ctx.load_texture(format!("mascot_frame_{i}"), img, egui::TextureOptions::LINEAR)
-    })
+impl MascotMood {
+    fn index(self) -> usize {
+        match self {
+            MascotMood::Idle => 0,
+            MascotMood::Blink => 1,
+            MascotMood::Listening => 2,
+            MascotMood::ListeningFocused => 3,
+            MascotMood::Speaking => 4,
+            MascotMood::Paused => 5,
+            MascotMood::Thinking => 6,
+            MascotMood::Confused => 7,
+            MascotMood::Happy => 8,
+            MascotMood::Cheer => 9,
+            MascotMood::Wink => 10,
+            MascotMood::Sleepy => 11,
+            MascotMood::Dozing => 12,
+            MascotMood::Adjusting => 13,
+            MascotMood::Surprised => 14,
+            MascotMood::Shy => 15,
+        }
+    }
+
+    fn anim_fps(self) -> f32 {
+        match self {
+            MascotMood::Idle => 7.0,
+            MascotMood::Blink => 10.0,
+            MascotMood::Listening => 10.0,
+            MascotMood::ListeningFocused => 8.0,
+            MascotMood::Speaking => 9.0,
+            MascotMood::Paused => 8.0,
+            MascotMood::Thinking => 7.0,
+            MascotMood::Confused => 7.5,
+            MascotMood::Happy => 8.0,
+            MascotMood::Cheer => 10.0,
+            MascotMood::Wink => 9.0,
+            MascotMood::Sleepy => 6.5,
+            MascotMood::Dozing => 5.5,
+            MascotMood::Adjusting => 8.0,
+            MascotMood::Surprised => 10.0,
+            MascotMood::Shy => 7.5,
+        }
+    }
+
+    fn is_one_way(self) -> bool {
+        matches!(self, MascotMood::Blink)
+    }
+
+    fn halo(self) -> Option<Color32> {
+        match self {
+            MascotMood::Idle | MascotMood::Blink | MascotMood::Dozing => None,
+            MascotMood::Listening | MascotMood::ListeningFocused => Some(ORANGE),
+            MascotMood::Speaking | MascotMood::Paused => Some(AMBER),
+            MascotMood::Thinking | MascotMood::Adjusting => Some(Color32::from_rgb(130, 155, 255)),
+            MascotMood::Confused => Some(Color32::from_rgb(255, 130, 130)),
+            MascotMood::Happy | MascotMood::Cheer => Some(YELLOW),
+            MascotMood::Wink | MascotMood::Shy => Some(Color32::from_rgb(255, 150, 190)),
+            MascotMood::Sleepy => Some(Color32::from_rgb(150, 160, 220)),
+            MascotMood::Surprised => Some(Color32::from_rgb(255, 170, 90)),
+        }
+    }
+}
+
+fn load_mascot_anim_textures(ctx: &egui::Context) -> Vec<egui::TextureHandle> {
+    let bytes_per_frame = MASCOT_ANIM_SIZE * MASCOT_ANIM_SIZE * 4;
+    (0..MASCOT_ANIM_MOODS * MASCOT_ANIM_FRAMES)
+        .map(|i| {
+            let slice = &MASCOT_ANIMS_RGBA[i * bytes_per_frame..(i + 1) * bytes_per_frame];
+            let img = egui::ColorImage::from_rgba_unmultiplied([MASCOT_ANIM_SIZE, MASCOT_ANIM_SIZE], slice);
+            ctx.load_texture(format!("mascot_anim_{i}"), img, egui::TextureOptions::LINEAR)
+        })
+        .collect()
 }
 
 fn draw_star4(painter: &egui::Painter, c: Pos2, r: f32, color: Color32) {
@@ -4152,9 +4305,10 @@ fn draw_rotated_image(painter: &egui::Painter, tex: &egui::TextureHandle, center
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Cute AI-drawn chibi anime cat-girl mascot (four transparent frames: idle, blink, listen, speak).
-/// The sprite itself comes from the generated 2x2 expression sheet; life is added in code with
-/// breathing, hopping, gentle tilting/sway, orbiting sparkles and music notes independent of the waveform.
+/// Tela-generated chibi anime cat-girl mascot (16 transparent 16-frame loops: idle, blink, listening,
+/// focused listening, speaking, paused, thinking, confused, happy, cheer, wink, sleepy, dozing,
+/// adjusting, surprised, shy). Frames ping-pong for a smooth loop; code adds hover/press feedback,
+/// soft coloured halos, a ground shadow and tiny particles.
 #[allow(clippy::too_many_arguments)]
 fn draw_mascot(
     painter: &egui::Painter,
@@ -4168,28 +4322,26 @@ fn draw_mascot(
     pressed: bool,
 ) {
     let idle = mood == MascotMood::Idle;
-    let listening = mood == MascotMood::Listening;
+    let wave = mood == MascotMood::Listening;
     let speaking = mood == MascotMood::Speaking;
 
+    // Motion lives mostly in the generated frames; these are small secondary touches.
     let hop = match mood {
-        MascotMood::Listening => (now * 5.4).sin().abs() * 2.5,
-        MascotMood::Speaking => (now * 6.2).sin().abs() * 1.9,
-        MascotMood::Idle => 0.0,
+        MascotMood::Listening => (now * 5.4).sin().abs() * 0.9,
+        MascotMood::Speaking => (now * 6.2).sin().abs() * 0.7,
+        MascotMood::Cheer => (now * 7.0).sin().abs() * 0.9,
+        MascotMood::Surprised => (now * 8.0).sin().abs() * 0.6,
+        _ => 0.0,
     };
-    let breath = if idle { (now * 1.7).sin() } else { 0.0 };
-    let sway = if idle {
-        (now * 1.25).sin() * 0.8
-    } else if listening {
-        (now * 4.0).sin() * 1.1
-    } else {
-        (now * 4.6).sin() * 1.3
-    };
-    let tilt = if idle {
-        (now * 1.3).sin() * 0.022
-    } else if listening {
-        (now * 4.2).sin() * 0.055
-    } else {
-        (now * 4.8).sin() * 0.040
+    let sway = match mood {
+        MascotMood::Idle => (now * 1.25).sin() * 0.25,
+        MascotMood::Listening => (now * 4.0).sin() * 0.35,
+        MascotMood::ListeningFocused => (now * 2.0).sin() * 0.15,
+        MascotMood::Speaking => (now * 4.6).sin() * 0.35,
+        MascotMood::Sleepy => (now * 1.8).sin() * 0.45,
+        MascotMood::Shy => (now * 2.3).sin() * 0.25,
+        MascotMood::Cheer => (now * 6.0).sin() * 0.30,
+        _ => 0.0,
     };
     let scale = if pressed {
         0.93
@@ -4198,31 +4350,29 @@ fn draw_mascot(
     } else {
         1.0
     };
-    let size = 68.0 * scale * (1.0 + 0.012 * breath);
-    let center = Pos2::new(cx + sway, cy - hop + 0.4 * breath);
+    let size = 72.0 * scale;
+    let center = Pos2::new(cx + sway, cy - hop);
 
-    // soft coloured halo while active (audio waveform stays completely independent on the right)
-    if !idle {
+    if let Some(col) = mood.halo() {
         let halo = 0.5 + 0.5 * (now * 3.2).sin();
-        let col = if speaking { AMBER } else { ORANGE };
         painter.circle_filled(Pos2::new(cx, cy - 1.0), 29.0 + halo * 2.0, col.gamma_multiply(0.13));
     }
 
     // ground shadow (shrinks slightly as she hops)
     painter.rect_filled(
-        Rect::from_center_size(Pos2::new(cx, 77.2), Vec2::new((25.0 - hop * 1.5).max(15.0), 4.2)),
+        Rect::from_center_size(Pos2::new(cx, 76.0), Vec2::new((25.0 - hop * 1.5).max(15.0), 4.2)),
         2.1,
         Color32::from_black_alpha(90),
     );
 
-    draw_rotated_image(painter, tex, center, Vec2::splat(size), tilt);
+    draw_rotated_image(painter, tex, center, Vec2::splat(size), 0.0);
 
-    if listening {
+    if wave {
         // orbiting sparkles around the waving chibi
         for k in 0..3 {
             let phase = ((now * 1.45 + k as f32 * 0.37) % 1.0 + 1.0) % 1.0;
             let ang = now * 1.3 + k as f32 * 2.09;
-            let rad = 25.0 + phase * 2.5;
+            let rad = 29.0 + phase * 2.0;
             let pos = Pos2::new(cx + ang.cos() * rad, cy - 5.0 + ang.sin() * rad * 0.50);
             let alpha = (1.0 - phase).clamp(0.0, 1.0);
             let star_size = 1.5 + 1.7 * alpha + 0.35 * level.clamp(0.0, 1.0);
@@ -4232,19 +4382,19 @@ fn draw_mascot(
         // little music notes drifting up beside her while reading aloud
         for k in 0..2 {
             let phase = ((now * 0.85 + k as f32 * 0.5) % 1.0 + 1.0) % 1.0;
-            let nx = cx + 24.0 + k as f32 * 4.0 + (now * 2.8 + k as f32 * 1.7).sin() * 1.8;
-            let ny = cy - 16.0 - phase * 14.0;
-            let alpha = ((1.0 - phase) * 0.95 + 0.05).clamp(0.0, 1.0);
-            draw_music_note(painter, Pos2::new(nx, ny), 1.55, mix(AMBER, ORANGE, 0.5).gamma_multiply(alpha));
+            let nx = cx + 27.0 + k as f32 * 3.0 + (now * 2.8 + k as f32 * 1.7).sin() * 1.6;
+            let ny = cy - 18.0 - phase * 12.0;
+            let alpha = ((1.0 - phase) * 0.85 + 0.05).clamp(0.0, 1.0);
+            draw_music_note(painter, Pos2::new(nx, ny), 1.35, mix(AMBER, ORANGE, 0.5).gamma_multiply(alpha));
         }
-    } else {
+    } else if idle {
         // occasional soft twinkle near her cat ear
         let tw = ((now * 0.55) % 1.0 + 1.0) % 1.0;
         if tw < 0.26 {
             let alpha = (tw / 0.26).sin().powi(2);
             draw_star4(
                 painter,
-                Pos2::new(cx + 24.0, cy - 22.0),
+                Pos2::new(cx + 25.0, cy - 23.0),
                 1.3 + 1.5 * alpha,
                 Color32::from_rgb(255, 224, 160).gamma_multiply(alpha * 0.85),
             );
