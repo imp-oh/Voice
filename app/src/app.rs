@@ -299,6 +299,8 @@ pub struct VoiceApp {
     hwnd: Option<isize>,
     window_styled: bool,
     always_on_top: bool,
+    pointer_down_prev: bool,
+    raised_above_foreground: bool,
     drag_anchor: Option<(i32, i32)>,
     hotkey: win::HotkeyController,
     hotkey_cfg: win::HotkeyConfig,
@@ -461,6 +463,8 @@ impl VoiceApp {
             hwnd: None,
             window_styled: false,
             always_on_top,
+            pointer_down_prev: false,
+            raised_above_foreground: false,
             drag_anchor: None,
             hotkey,
             hotkey_cfg: win::initial_hotkey_config(),
@@ -2637,7 +2641,7 @@ impl VoiceApp {
                             |ui| {
                                 ui.add_space(2.0);
                                 ui.label(
-                                    RichText::new("关闭后按普通窗口层级显示，点击可见部分自动置前；重新打开即可恢复始终置顶。")
+                                    RichText::new("关闭后按普通窗口层级显示；点胶囊置前，点其他软件自动回落其下。")
                                         .size(11.0)
                                         .color(SF_TERTIARY),
                                 );
@@ -3704,9 +3708,23 @@ impl eframe::App for VoiceApp {
             }
             // Not pinned: a normal window rises above other apps when clicked, without taking
             // keyboard focus (keep NOACTIVATE so dictation/injection still targets the text app).
-            if !self.always_on_top && ctx.input(|i| i.pointer.any_pressed()) {
-                if win::raise_without_focus(h) {
-                    self.log_app("raised to front on click (non-topmost)");
+            // Poll the global mouse-button edge too: clicking the other app again must put the
+            // capsule back behind it, even when that app was already foreground and Windows
+            // therefore would not reorder it by itself.
+            let down = win::pointer_button_down();
+            let pressed_edge = down && !self.pointer_down_prev;
+            self.pointer_down_prev = down;
+            if self.always_on_top {
+                self.raised_above_foreground = false;
+            } else if pressed_edge {
+                if win::cursor_over_window(h) {
+                    if win::raise_without_focus(h) {
+                        self.raised_above_foreground = true;
+                        self.log_app("raised to front on click (non-topmost)");
+                    }
+                } else if self.raised_above_foreground && win::lower_below_foreground(h) {
+                    self.raised_above_foreground = false;
+                    self.log_app("lowered behind foreground after outside click");
                 }
             }
         }

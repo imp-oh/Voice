@@ -192,12 +192,12 @@ mod imp {
         INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, VK_RETURN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
-        GetWindowRect, SetForegroundWindow,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, MsgWaitForMultipleObjects,
-        PeekMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MSG,
+        BringWindowToTop, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+        GetWindowLongPtrW, GetWindowRect, SetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, MsgWaitForMultipleObjects, PeekMessageW, SetWindowLongPtrW,
+        SetWindowPos, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MSG,
         PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, WM_HOTKEY, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        SWP_NOZORDER, WM_HOTKEY, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -274,6 +274,53 @@ mod imp {
             let top = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, flags);
             let normal = SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
             top != 0 && normal != 0
+        }
+    }
+
+    /// True while any mouse button is held down anywhere on the desktop (not only over us).
+    pub fn pointer_button_down() -> bool {
+        unsafe {
+            let left = GetAsyncKeyState(0x01) as u16 & 0x8000 != 0; // VK_LBUTTON
+            let right = GetAsyncKeyState(0x02) as u16 & 0x8000 != 0; // VK_RBUTTON
+            let middle = GetAsyncKeyState(0x04) as u16 & 0x8000 != 0; // VK_MBUTTON
+            left || right || middle
+        }
+    }
+
+    /// Whether the cursor currently hits our window (so the click is ours, not another app's).
+    pub fn cursor_over_window(hwnd: isize) -> bool {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return false;
+            }
+            let hit = WindowFromPoint(pt);
+            if hit.is_null() {
+                return false;
+            }
+            GetAncestor(hit, GA_ROOT) == hwnd as HWND
+        }
+    }
+
+    /// After a non-topmost capsule was raised above the current foreground app, put it back just
+    /// behind that app when the user clicks the other app again (it may already be foreground,
+    /// so Windows would not otherwise reorder it). Desktop/taskbar/topmost windows are left alone.
+    pub fn lower_below_foreground(hwnd: isize) -> bool {
+        unsafe {
+            let h = hwnd as HWND;
+            let fg = GetForegroundWindow();
+            if fg.is_null() || fg == h {
+                return false;
+            }
+            let fg_ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+            if fg_ex & WS_EX_TOPMOST as isize != 0 {
+                return false;
+            }
+            let cls = window_class(fg);
+            if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+                return false;
+            }
+            SetWindowPos(h, fg, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != 0
         }
     }
 
@@ -672,6 +719,18 @@ mod imp {
     ) {
     }
 
+    pub fn pointer_button_down() -> bool {
+        false
+    }
+
+    pub fn cursor_over_window(_hwnd: isize) -> bool {
+        false
+    }
+
+    pub fn lower_below_foreground(_hwnd: isize) -> bool {
+        false
+    }
+
     pub fn raise_without_focus(_hwnd: isize) -> bool {
         false
     }
@@ -738,10 +797,10 @@ mod imp {
 }
 
 pub use imp::{
-    clipboard_seq, cursor_pos, ensure_no_activate, focus_window, foreground_window, get_clipboard_text,
-    inject_text, make_no_activate, move_window, raise_without_focus, restore_foreground,
-    send_copy_shortcut, set_clipboard_text, set_pill_region, spawn_hotkey_controller,
-    wait_hotkey_released, window_pos,
+    clipboard_seq, cursor_over_window, cursor_pos, ensure_no_activate, focus_window,
+    foreground_window, get_clipboard_text, inject_text, lower_below_foreground, make_no_activate,
+    move_window, pointer_button_down, raise_without_focus, restore_foreground, send_copy_shortcut,
+    set_clipboard_text, set_pill_region, spawn_hotkey_controller, wait_hotkey_released, window_pos,
 };
 
 #[cfg(test)]
