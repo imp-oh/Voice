@@ -174,7 +174,7 @@ scripts\bootstrap_env.ps1 -Component all       # 下载 + 听写 + Kokoro 朗读
 ```
 
 - `app/src/app.rs`：胶囊 UI（动效、圆形按钮、消息面板、Apple 风格设置面板、听写注入、热键录制）；`app/src/playback.rs` 为 cpal 播放线程与实时重采样倍率。
-- `app/mascot_anims_144.rgba`：16 状态 × 16 帧透明动画贴图（256 帧）；`scripts/build_mascot_anims.py` 从 Tela 生成的 512×512 品红底动作视频（`idle/blink/listen/focused/speak/paused/think/confused/happy/cheer/wink/sleepy/doze/adjust/surprised/shy.mp4`）抽帧、抠图、统一对齐打包。`app/mascot_sheet.png` / `app/mascot_frames_192.rgba` 与 `scripts/build_mascot_frames.py` 保留为旧版四帧精灵图方案（2×2 角色图切四帧透明贴图）。
+- `app/mascot_anims_144.bin`：16 状态 × 16 帧透明动画贴图（256 帧，144×144 RGBA），采用 RGB 帧间差分 + raw alpha 双 zlib 流无损压缩（6.58 MB，相比 21.2 MB 原始 RGBA 减少约 69%），启动时逐字节还原为与原始帧完全一致的纹理；`scripts/build_mascot_anims.py` 从 Tela 生成的 512×512 品红底动作视频（`idle/blink/listen/focused/speak/paused/think/confused/happy/cheer/wink/sleepy/doze/adjust/surprised/shy.mp4`）抽帧、抠图、统一对齐、无损压缩打包。`app/mascot_sheet.png` / `app/mascot_frames_192.rgba` 与 `scripts/build_mascot_frames.py` 保留为旧版四帧精灵图方案（2×2 角色图切四帧透明贴图）。
 - `app/src/win.rs`：Win32 无焦点置顶样式、圆角区域裁剪、SendInput Unicode 注入、全局热键线程、拖动与焦点交接。
 - `app/src/audio.rs`：cpal 输入设备枚举 `input_snapshot()`（同时取设备列表与系统默认端点）、后台设备监听线程 `spawn_device_watcher`（空快照防抖，避免采集流活动时枚举瞬时为空造成误切换）、`start_capture()` 按名称打开采集流；`app/src/app.rs` 的 `resolve_device_selection` 负责自动/手动设备选择策略，`retarget_capture` 在设备变化或默认切换时重开采集流。
 - `app/src/pipeline.rs` / `vad.rs` / `resample.rs`：重采样、能量 VAD（20 ms 帧、自适应门限、0.7 s 静音定稿、300 ms 预卷、最长 30 s）。

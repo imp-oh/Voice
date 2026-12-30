@@ -1,22 +1,27 @@
 # -*- coding: utf-8 -*-
 """Convert Tela-generated character action clips (pure magenta #FF00FF background)
-into 16-frame transparent RGBA loops packed for `include_bytes!` in the app.
+into 16-frame transparent RGBA loops packed losslessly for `include_bytes!` in the app.
 
-Usage: python scripts/build_mascot_anims.py [clips_dir] [out.rgba]
+Usage: python scripts/build_mascot_anims.py [clips_dir] [out.bin]
 Input clips: idle, blink, listen, focused, speak, paused, think, confused,
 happy, cheer, wink, sleepy, doze, adjust, surprised, shy (.mp4).
 Output order matches MascotMood (16 states) in the app.
 All clips share one crop box and scale so the character stays the same size across moods.
+
+Output: raw 144x144 RGBA frames are reconstructed bit-for-bit at startup from two zlib
+streams (RGB temporal deltas + raw alpha); no visible change vs the old .rgba blob.
 """
 import os
+import struct
 import subprocess
 import sys
+import zlib
 from PIL import Image
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DIR = os.path.join(ROOT, "tmp", "tela")
-DEFAULT_OUT = os.path.join(ROOT, "app", "mascot_anims_144.rgba")
+DEFAULT_OUT = os.path.join(ROOT, "app", "mascot_anims_144.bin")
 SIZE = 144
 INNER = SIZE - 8
 FRAMES_PER_MOOD = 16
@@ -149,9 +154,21 @@ def main():
             row.append(canvas)
         preview_rows.append((label, row))
 
+    frames = np.stack(packed, axis=0)
+    rgb = frames[..., :3].copy()
+    for m in range(len(CLIPS)):
+        base = m * FRAMES_PER_MOOD
+        for f in range(FRAMES_PER_MOOD - 1, 0, -1):
+            rgb[base + f] = (rgb[base + f].astype(np.int16) - rgb[base + f - 1].astype(np.int16)).astype(np.uint8)
+    alpha = frames[..., 3].copy()
+    rgb_enc = zlib.compressobj(9, zlib.DEFLATED, 15, memLevel=8, strategy=zlib.Z_RLE)
+    rgb_bytes = rgb_enc.compress(rgb.tobytes()) + rgb_enc.flush()
+    alpha_enc = zlib.compressobj(9, zlib.DEFLATED, 15, memLevel=8, strategy=zlib.Z_FILTERED)
+    alpha_bytes = alpha_enc.compress(alpha.tobytes()) + alpha_enc.flush()
     with open(out, "wb") as f:
-        for fr in packed:
-            f.write(fr.tobytes())
+        f.write(struct.pack("<4sII", b"VMA1", len(rgb_bytes), len(alpha_bytes)))
+        f.write(rgb_bytes)
+        f.write(alpha_bytes)
 
     prev_w, prev_h = SIZE * FRAMES_PER_MOOD, SIZE * len(preview_rows)
     prev = Image.new("RGBA", (prev_w, prev_h), (23, 25, 31, 255))

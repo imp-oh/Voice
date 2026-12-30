@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write as _};
+use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +36,7 @@ const SPEAK_TOTAL_H: f32 = 234.0; // 84 pill + 10 gap + 130 body + 10 bottom
 const MASCOT_ANIM_SIZE: usize = 144;
 const MASCOT_ANIM_FRAMES: usize = 16;
 const MASCOT_ANIM_MOODS: usize = 16;
-static MASCOT_ANIMS_RGBA: &[u8] = include_bytes!("../mascot_anims_144.rgba");
+static MASCOT_ANIMS_BLOB: &[u8] = include_bytes!("../mascot_anims_144.bin");
 
 const WINDOW_BG: Color32 = Color32::from_rgb(11, 12, 16);
 const PILL_BG: Color32 = Color32::from_rgb(23, 25, 31);
@@ -4262,11 +4262,54 @@ impl MascotMood {
     }
 }
 
+fn decode_mascot_anims() -> Vec<u8> {
+    let blob = MASCOT_ANIMS_BLOB;
+    assert!(blob.len() >= 12 && &blob[..4] == b"VMA1", "内置小人动画资源损坏");
+    let rgb_len = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
+    let alpha_len = u32::from_le_bytes(blob[8..12].try_into().unwrap()) as usize;
+    let rgb_end = 12 + rgb_len;
+    assert!(rgb_end + alpha_len <= blob.len(), "内置小人动画资源长度无效");
+    let frame_pixels = MASCOT_ANIM_SIZE * MASCOT_ANIM_SIZE;
+    let total_frames = MASCOT_ANIM_MOODS * MASCOT_ANIM_FRAMES;
+    let mut rgb = vec![0u8; total_frames * frame_pixels * 3];
+    flate2::read::ZlibDecoder::new(&blob[12..rgb_end])
+        .read_exact(&mut rgb)
+        .expect("内置小人动画 RGB 解码失败");
+    let mut alpha = vec![0u8; total_frames * frame_pixels];
+    flate2::read::ZlibDecoder::new(&blob[rgb_end..rgb_end + alpha_len])
+        .read_exact(&mut alpha)
+        .expect("内置小人动画 alpha 解码失败");
+    let frame_rgb = frame_pixels * 3;
+    for mood in 0..MASCOT_ANIM_MOODS {
+        for f in 1..MASCOT_ANIM_FRAMES {
+            let prev = (mood * MASCOT_ANIM_FRAMES + f - 1) * frame_rgb;
+            let cur = (mood * MASCOT_ANIM_FRAMES + f) * frame_rgb;
+            for i in 0..frame_rgb {
+                rgb[cur + i] = rgb[cur + i].wrapping_add(rgb[prev + i]);
+            }
+        }
+    }
+    let mut out = vec![0u8; total_frames * frame_pixels * 4];
+    for fr in 0..total_frames {
+        let rb = fr * frame_rgb;
+        let ab = fr * frame_pixels;
+        let ob = fr * frame_pixels * 4;
+        for p in 0..frame_pixels {
+            out[ob + p * 4] = rgb[rb + p * 3];
+            out[ob + p * 4 + 1] = rgb[rb + p * 3 + 1];
+            out[ob + p * 4 + 2] = rgb[rb + p * 3 + 2];
+            out[ob + p * 4 + 3] = alpha[ab + p];
+        }
+    }
+    out
+}
+
 fn load_mascot_anim_textures(ctx: &egui::Context) -> Vec<egui::TextureHandle> {
+    let rgba = decode_mascot_anims();
     let bytes_per_frame = MASCOT_ANIM_SIZE * MASCOT_ANIM_SIZE * 4;
     (0..MASCOT_ANIM_MOODS * MASCOT_ANIM_FRAMES)
         .map(|i| {
-            let slice = &MASCOT_ANIMS_RGBA[i * bytes_per_frame..(i + 1) * bytes_per_frame];
+            let slice = &rgba[i * bytes_per_frame..(i + 1) * bytes_per_frame];
             let img = egui::ColorImage::from_rgba_unmultiplied([MASCOT_ANIM_SIZE, MASCOT_ANIM_SIZE], slice);
             ctx.load_texture(format!("mascot_anim_{i}"), img, egui::TextureOptions::LINEAR)
         })
@@ -4707,7 +4750,7 @@ fn install_system_fonts(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_device_selection;
+    use super::{decode_mascot_anims, resolve_device_selection};
 
     fn list(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
@@ -4761,5 +4804,17 @@ mod tests {
         let (follow, idx) = resolve_device_selection(&[], Some("耳机"), Some("耳机"), true);
         assert!(follow);
         assert_eq!(idx, 0);
+    }
+
+    #[test]
+    fn mascot_anim_asset_is_lossless() {
+        let bytes = decode_mascot_anims();
+        assert_eq!(bytes.len(), 16 * 16 * 144 * 144 * 4);
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        assert_eq!(hash, 0xba6929f048c55f94, "compressed mascot frames must match the original RGBA bytes");
     }
 }
