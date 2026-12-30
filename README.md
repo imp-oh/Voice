@@ -42,7 +42,7 @@
   - **快捷键**：开始/停止、预交上屏、朗读选中文字三个热键的开关与按键录制字段。
   - **模型**：应用内模型管理器。**下载源**可在 **ModelScope / HuggingFace** 间切换（HuggingFace 直连不可达时自动改用 `hf-mirror.com`）；**运行环境**行会检测模型下载器使用的 Python，未找到时显示「未安装（需 Python）」——点「**一键安装**」自动下载官方便携 Python 3.12.8 到 exe 同级 `runtime/python/` 并安装 `requests` / `huggingface_hub` / `modelscope`（**无需电脑预装 Python、无需管理员权限**，约 15–60 秒）；点「**安装听写**」会在同一便携 Python 中继续安装本地听写依赖 `qwen-asr`（检测到 NVIDIA 显卡时自动安装 CUDA 11.8 版 PyTorch 2.7.0，约 2–3 GB，需几分钟）；点「**安装朗读**」会安装 Kokoro 朗读依赖（`kokoro` / `misaki` / `spacy` / 中文文本前端 / espeak-ng，检测到 NVIDIA 显卡时同样复用或安装 CUDA 版 PyTorch，已装听写环境时只需约几十秒到一两分钟），之后下载 Kokoro-82M 并点「使用」，按朗读热键即可直接朗读；日志在 `logs/env-install.log`。安装就绪后即可一键下载 ASR 模型（Qwen3-ASR-1.7B · 4.4 GB / Qwen3-ASR-0.6B · 1.9 GB，下载完成后点「使用」即可切换识别模型并自动重启边车）；一键下载 TTS 模型（CosyVoice2-0.5B 或 Kokoro-82M，含中文发音人）；「自定义地址」支持粘贴 ModelScope/HuggingFace 模型页链接、`owner/name` 仓库名，或直接填 zip / 单文件直链；所有模型统一落到 exe 同级 `models/` 目录，界面显示实时大小/阶段/耗时与错误信息，日志在 `logs/download.log`。
   - 底部状态与「退出应用」。
-- **v1.0 胶囊与图标**：`icon.svg` 渲染的多尺寸 `icon.ico` 已嵌入 exe，窗口图标同步显示。
+- **应用图标**：使用 Q 版动画角色（橙发猫耳耳机少女），深色圆角底 + 橙色光晕；`scripts/build_icon.py` 从 `app/mascot_sheet.png` 的待机角色格生成多尺寸 `icon.ico`（16–256）、`icon.png` 与 `icon_256.rgba`，分别嵌入 exe 资源与窗口图标。
 - **离线 & 本地**：模型权重在本地（默认 `models/Qwen3-ASR-1.7B`），不上传任何音频。
 
 ## 打包与运行
@@ -182,7 +182,7 @@ scripts\bootstrap_env.ps1 -Component all       # 下载 + 听写 + Kokoro 朗读
 - `app/src/pipeline.rs` / `vad.rs` / `resample.rs`：重采样、能量 VAD（20 ms 帧、自适应门限、0.7 s 静音定稿、300 ms 预卷、最长 30 s）。
 - `app/src/asr.rs`：Python 边车会话（generation 标记支持换模型热重启）。
 - `asr/asr_worker.py`：加载模型，stdin/stdout JSON-lines 协议（`transcribe` / `ping` / `quit`）。
-- `app/build.rs` + `icon.ico`：把 `icon.svg` 渲染的图标嵌入 exe 资源；`icon_256.rgba` 作为窗口图标。
+- `app/build.rs` + `icon.ico` / `icon_256.rgba`：exe 资源图标与窗口图标；由 `scripts/build_icon.py` 从 `mascot_sheet.png` 的动画角色形象生成。
 
 ## 测试与验证
 
