@@ -18,6 +18,8 @@
 
 > A tiny always-on-top call-style capsule bar for real-time local speech-to-text (dictation)
 > with Qwen3-ASR-1.7B. Rust GUI (eframe/egui + cpal) + Python sidecar over stdio JSON-lines.
+>
+> GitHub 仓库：<https://github.com/imp-oh/Voice> · 运行版下载：<https://github.com/imp-oh/Voice/releases>
 
 ## 功能
 
