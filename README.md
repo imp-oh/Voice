@@ -72,6 +72,17 @@ dist/Voice/
 - 便携环境由 `scripts/bootstrap_env.ps1` 安装：默认 `-Component download`（仅下载依赖），`-Component asr`（加装 `qwen-asr` + CUDA PyTorch），`-Component tts`（加装 Kokoro 朗读依赖），`-Component all`（下载 + 听写 + Kokoro 朗读）；从 NuGet 官方源下载 Python 3.12.8（含 pip/venv），失败自动尝试备用源，pip 安装失败自动切换 PyPI 镜像。
 - 压缩包：`dist/Voice-win64.zip`（不含模型与 Python 运行时；首次使用时由应用内按钮安装便携运行时，或直接复制开发机的 `.venv`/`runtime` 目录）。
 
+### Linux x64
+
+发布包为 `dist/Voice-linux-x64.tar.gz`，解压得到 `Voice-linux-x64/` 目录（x86_64，glibc 2.31+）：
+
+1. 系统需有 `libasound2`、`libx11-6`、`libxkbcommon0`、`libwayland-client0` 与可用的 OpenGL 驱动（常见桌面发行版通常已安装）；Debian/Ubuntu 可执行 `sudo apt-get install libasound2 libx11-6 libxkbcommon0 libwayland-client0`。
+2. 在解压目录执行 `bash scripts/setup-linux.sh`：自动创建 `.venv`，安装 `requests`/`huggingface_hub`/`modelscope`/`qwen-asr`；检测到 NVIDIA GPU 时安装 CUDA 11.8 版 PyTorch；加 `--with-kokoro` 可一并安装 Kokoro 朗读依赖。
+3. 运行 `./Start.sh` 启动；模型可点应用内「模型」页下载到 exe 同级 `models/`，或命令行：`./.venv/bin/python scripts/model_download.py --models-dir models --preset qwen3-asr-1.7b --source modelscope`。
+4. 可选：运行 `./install-desktop.sh` 把 `Voice` 添加到桌面应用菜单（自动写入当前解压目录的绝对路径与图标）。
+
+> Linux 版当前支持界面、麦克风采集（ALSA）、本地听写/朗读与模型下载；全局热键、窗口无焦点置顶样式与 `SendInput` 文本注入目前仍为 Windows 专用实现，Linux 下听写结果显示在历史中但不会自动注入到其他窗口。
+
 ### 源码运行
 
 ```powershell

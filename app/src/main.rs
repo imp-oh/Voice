@@ -169,6 +169,30 @@ fn find_project_root() -> Option<PathBuf> {
     exe_dir.or(cwd)
 }
 
+#[cfg(not(windows))]
+fn find_python_in_path() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for name in ["python3", "python"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn default_python() -> PathBuf {
+    PathBuf::from("python")
+}
+
+#[cfg(not(windows))]
+fn default_python() -> PathBuf {
+    find_python_in_path().unwrap_or_else(|| PathBuf::from("python3"))
+}
+
 fn resolve_python(root: &Path) -> PathBuf {
     if let Ok(p) = std::env::var("VOICE_STUDIO_PYTHON") {
         if !p.is_empty() {
@@ -187,7 +211,7 @@ fn resolve_python(root: &Path) -> PathBuf {
     if runtime.is_file() {
         return runtime;
     }
-    PathBuf::from("python")
+    default_python()
 }
 
 /// Python interpreter for the CosyVoice2 sidecar: dedicated `.venv-tts`, env override, then `.venv`.

@@ -1582,6 +1582,15 @@ impl VoiceApp {
         if self.env_running {
             return;
         }
+        #[cfg(not(windows))]
+        {
+            let _ = component;
+            let msg = "Linux 版请在程序目录运行：bash scripts/setup-linux.sh".to_string();
+            self.env_error = Some(msg.clone());
+            self.log_app("env install unavailable on this OS; use scripts/setup-linux.sh");
+            self.set_banner(msg);
+            return;
+        }
         let Some(log_path) = self.settings.bootstrap_log.clone() else { return };
         let script = self.settings.bootstrap_script.clone();
         if !script.is_file() {
