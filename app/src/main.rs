@@ -89,6 +89,7 @@ const BUNDLED_ASSETS: &[(&str, &[u8])] = &[
     ("asr/tts_worker.py", include_bytes!("../../asr/tts_worker.py")),
     ("scripts/model_download.py", include_bytes!("../../scripts/model_download.py")),
     ("scripts/bootstrap_env.ps1", include_bytes!("../../scripts/bootstrap_env.ps1")),
+    ("scripts/setup-linux.sh", include_bytes!("../../scripts/setup-linux.sh")),
     ("scripts/setup.ps1", include_bytes!("../../scripts/setup.ps1")),
     ("scripts/setup-tts.ps1", include_bytes!("../../scripts/setup-tts.ps1")),
     ("scripts/start.ps1", include_bytes!("../../scripts/start.ps1")),

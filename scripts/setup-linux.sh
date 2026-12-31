@@ -5,12 +5,20 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WITH_KOKORO=0
-for arg in "$@"; do
-    case "$arg" in
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         --with-kokoro|--with-read-aloud) WITH_KOKORO=1 ;;
-        *) echo "Unknown option: $arg" >&2; exit 2 ;;
+        --root)
+            shift
+            if [ "$#" -eq 0 ]; then echo "--root requires a directory" >&2; exit 2; fi
+            mkdir -p "$1"
+            ROOT="$(cd "$1" && pwd)"
+            ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
+    shift
 done
 
 PY="${PYTHON:-python3}"
@@ -43,4 +51,4 @@ fi
 
 "$VPY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
 echo "[Voice] Linux Python 环境已就绪：$VENV"
-echo "模型下载：$VPY $ROOT/scripts/model_download.py --models-dir $ROOT/models --preset qwen3-asr-1.7b --source modelscope"
+echo "模型下载：$VPY $SCRIPT_DIR/model_download.py --models-dir $ROOT/models --preset qwen3-asr-1.7b --source modelscope"
