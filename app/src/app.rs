@@ -3463,19 +3463,32 @@ impl VoiceApp {
             .interact(hang_rect, egui::Id::unique("pill_hang"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
 
-        // ---- manual dragging (works without window activation) ----
-        if r_drag.drag_started() {
-            if let (Some((cx, cy)), Some((wx, wy))) = (win::cursor_pos(), self.hwnd.and_then(win::window_pos)) {
-                self.drag_anchor = Some((wx - cx, wy - cy));
+        // ---- manual dragging: Windows moves via Win32 without activation; Linux uses winit StartDrag ----
+        #[cfg(windows)]
+        {
+            if r_drag.drag_started() {
+                if let (Some((cx, cy)), Some((wx, wy))) = (win::cursor_pos(), self.hwnd.and_then(win::window_pos)) {
+                    self.drag_anchor = Some((wx - cx, wy - cy));
+                }
+            }
+            if r_drag.dragged() {
+                if let (Some((ax, ay)), Some((cx, cy)), Some(h)) = (self.drag_anchor, win::cursor_pos(), self.hwnd) {
+                    win::move_window(h, cx + ax, cy + ay);
+                }
+            }
+            if r_drag.drag_stopped() {
+                self.drag_anchor = None;
             }
         }
-        if r_drag.dragged() {
-            if let (Some((ax, ay)), Some((cx, cy)), Some(h)) = (self.drag_anchor, win::cursor_pos(), self.hwnd) {
-                win::move_window(h, cx + ax, cy + ay);
+        #[cfg(not(windows))]
+        {
+            if r_drag.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                self.log_app("drag start -> ViewportCommand::StartDrag");
             }
-        }
-        if r_drag.drag_stopped() {
-            self.drag_anchor = None;
+            if r_drag.drag_stopped() {
+                self.drag_anchor = None;
+            }
         }
 
         // ---- waveform: independent audio feedback (orange -> yellow while listening, amber while reading) ----
@@ -3787,6 +3800,7 @@ impl eframe::App for VoiceApp {
 
         if !self.window_styled {
             self.window_styled = true;
+            #[cfg(windows)]
             match win::make_no_activate(win::WINDOW_TITLE, self.always_on_top) {
                 Ok(hwnd) => {
                     self.hwnd = Some(hwnd);
@@ -3800,6 +3814,8 @@ impl eframe::App for VoiceApp {
                     self.set_banner(format!("无焦点样式失败：{e}"));
                 }
             }
+            #[cfg(not(windows))]
+            self.log_app("window styled: native Linux window");
         }
         // winit may overwrite the extended style with its cached flags; keep our bits applied.
         if let Some(h) = self.hwnd {
