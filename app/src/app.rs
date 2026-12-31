@@ -1584,11 +1584,154 @@ impl VoiceApp {
         }
         #[cfg(not(windows))]
         {
-            let _ = component;
-            let msg = "Linux 版请运行 voice-setup，或在程序目录运行 bash scripts/setup-linux.sh".to_string();
-            self.env_error = Some(msg.clone());
-            self.log_app("env install unavailable on this OS; use scripts/setup-linux.sh");
-            self.set_banner(msg);
+            let root = self.settings.root_dir.clone();
+            let script = root.join("scripts").join("setup-linux.sh");
+            if !script.is_file() {
+                let err = format!("找不到环境安装脚本：{}（请确认安装完整）", script.display());
+                self.env_error = Some(err.clone());
+                self.log_app(&format!("env install error: {err}"));
+                self.set_banner(format!("运行环境安装失败：{err}"));
+                return;
+            }
+            let log_path = self
+                .settings
+                .bootstrap_log
+                .clone()
+                .unwrap_or_else(|| root.join("logs").join("env-install.log"));
+            if let Some(parent) = log_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            self.env_running = true;
+            self.env_component = component;
+            self.env_stage = match component {
+                "asr" => "准备安装听写环境…",
+                "tts" => "准备安装 Kokoro 朗读依赖…",
+                "all" => "准备安装听写与朗读环境…",
+                _ => "准备安装下载环境…",
+            }
+            .to_string();
+            self.env_started = Some(Instant::now());
+            self.env_error = None;
+            self.env_done = None;
+            self.log_app(&format!(
+                "env install start script={} root={} component={component} log={}",
+                script.display(),
+                root.display(),
+                log_path.display()
+            ));
+            let tx = self.ui_tx.clone();
+            let fail_script = script.clone();
+            let _ = std::thread::Builder::new().name("env-install".into()).spawn(move || {
+                let log_shared = File::create(&log_path)
+                    .ok()
+                    .map(|f| Arc::new(std::sync::Mutex::new(f)));
+                let mut cmd = Command::new("bash");
+                cmd.arg(&script)
+                    .arg("--root")
+                    .arg(&root)
+                    .arg("--component")
+                    .arg(component)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .env("PYTHONUNBUFFERED", "1");
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::EnvError {
+                            error: format!(
+                                "无法启动 bash 环境安装器（{}）：{e}",
+                                fail_script.display()
+                            ),
+                        });
+                        return;
+                    }
+                };
+                let log_for_stdout = log_shared.clone();
+                let stderr_handle = child.stderr.take().map(|stderr| {
+                    let log_for_stderr = log_shared.clone();
+                    std::thread::Builder::new()
+                        .name("env-install-log".into())
+                        .spawn(move || -> Vec<String> {
+                            let mut tail = std::collections::VecDeque::with_capacity(8);
+                            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                                let line = line.trim_end().to_string();
+                                if line.trim().is_empty() {
+                                    continue;
+                                }
+                                if let Some(log) = log_for_stderr.as_ref() {
+                                    if let Ok(mut f) = log.lock() {
+                                        let _ = writeln!(f, "{line}");
+                                        let _ = f.flush();
+                                    }
+                                }
+                                if tail.len() >= 8 {
+                                    tail.pop_front();
+                                }
+                                tail.push_back(line);
+                            }
+                            tail.into_iter().collect()
+                        })
+                        .ok()
+                });
+                if let Some(stdout) = child.stdout.take() {
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        let raw = line.trim();
+                        if raw.is_empty() {
+                            continue;
+                        }
+                        if let Some(log) = log_for_stdout.as_ref() {
+                            if let Ok(mut f) = log.lock() {
+                                let _ = writeln!(f, "{raw}");
+                                let _ = f.flush();
+                            }
+                        }
+                        if let Some(msg) = raw.strip_prefix("[Voice] ") {
+                            let msg = msg.trim();
+                            if !msg.is_empty() {
+                                let _ = tx.send(UiEvent::EnvStatus { message: msg.to_string() });
+                            }
+                        }
+                    }
+                }
+                let status = child.wait();
+                let stderr_tail = stderr_handle
+                    .flatten()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let code = status.ok().and_then(|s| s.code());
+                if code == Some(0) {
+                    let python = root.join(".venv").join("bin").join("python");
+                    if python.is_file() {
+                        let _ = tx.send(UiEvent::EnvDone {
+                            python: python.display().to_string(),
+                        });
+                    } else {
+                        let _ = tx.send(UiEvent::EnvError {
+                            error: format!(
+                                "环境安装脚本已结束，但未找到 {}（请查看 logs/env-install.log）",
+                                python.display()
+                            ),
+                        });
+                    }
+                } else {
+                    let detail = stderr_tail
+                        .iter()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            format!(
+                                "环境安装失败（退出码 {}）",
+                                code.map(|c| c.to_string()).unwrap_or_else(|| "未知".to_string())
+                            )
+                        });
+                    let brief: String = detail.chars().take(240).collect();
+                    let _ = tx.send(UiEvent::EnvError {
+                        error: format!("{brief}（详见 logs/env-install.log）"),
+                    });
+                }
+            });
             return;
         }
         let Some(log_path) = self.settings.bootstrap_log.clone() else { return };
@@ -3895,6 +4038,19 @@ impl eframe::App for VoiceApp {
             if self.frames % 60 == 0 {
                 self.write_ui_dump(&path);
             }
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        #[cfg(not(windows))]
+        {
+            // Without a Win32 region mask, Linux relies on real window transparency:
+            // a zero-alpha clear keeps the area outside the rounded capsule invisible.
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        #[cfg(windows)]
+        {
+            egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
         }
     }
 
